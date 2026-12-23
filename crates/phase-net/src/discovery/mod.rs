@@ -232,6 +232,13 @@ pub type BlobStreamHandler = Arc<
         + 'static,
 >;
 
+/// Peer-connection callback. Fired once for every newly established libp2p
+/// connection, after its first Identify has registered the peer's addresses
+/// with Kademlia, with the authenticated remote `PeerId`. The callback runs on
+/// the swarm driver task and must not block; callers that need to do real
+/// work should hand it to their own task.
+pub type PeerConnectHandler = Arc<dyn Fn(PeerId) + Send + Sync + 'static>;
+
 /// Workload-neutral pipeline-stage execution callback. `phase-net` validates
 /// frame bounds and delivers the authenticated libp2p `PeerId` alongside the
 /// opaque `ShardStageRequest`; the workload layer enforces authorization,
@@ -1825,6 +1832,9 @@ pub struct Discovery {
     job_relay_stream_control: libp2p_stream::Control,
     job_relay_stream_handler: Arc<RwLock<Option<JobRelayStreamHandler>>>,
     blob_stream_handler: Arc<RwLock<Option<BlobStreamHandler>>>,
+    /// Notified once per connection, after the first Identify on it has
+    /// been processed. `None` → no callback.
+    peer_connect_handler: Arc<std::sync::RwLock<Option<PeerConnectHandler>>>,
     shard_stage_handler: Arc<RwLock<Option<ShardStageHandler>>>,
     pair_handler: Arc<RwLock<Option<PairHandler>>>,
     shard_rpc_handler: Arc<RwLock<Option<ShardRpcHandler>>>,
@@ -2117,6 +2127,8 @@ impl Discovery {
             Arc::new(RwLock::new(None));
         let blob_stream_handler: Arc<RwLock<Option<BlobStreamHandler>>> =
             Arc::new(RwLock::new(None));
+        let peer_connect_handler: Arc<std::sync::RwLock<Option<PeerConnectHandler>>> =
+            Arc::new(std::sync::RwLock::new(None));
         let shard_stage_handler: Arc<RwLock<Option<ShardStageHandler>>> =
             Arc::new(RwLock::new(None));
         let shard_rpc_handler: Arc<RwLock<Option<ShardRpcHandler>>> = Arc::new(RwLock::new(None));
@@ -2316,6 +2328,7 @@ impl Discovery {
             Arc::new(RwLock::new(HashMap::new()));
         let driver_metrics = Arc::clone(&peer_transport_metrics);
         let (shutdown_signal, shutdown_rx) = tokio::sync::watch::channel(false);
+        let driver_peer_connect_handler = peer_connect_handler.clone();
         let driver = tokio::spawn(async move {
             Driver::run(
                 swarm,
@@ -2327,6 +2340,7 @@ impl Discovery {
                 local_addresses,
                 driver_metrics,
                 shutdown_rx,
+                driver_peer_connect_handler,
             )
             .await;
             // The swarm owns the connection tasks; dropping it also
@@ -2345,6 +2359,7 @@ impl Discovery {
             job_relay_stream_control,
             job_relay_stream_handler,
             blob_stream_handler,
+            peer_connect_handler,
             shard_stage_handler,
             pair_handler,
             shard_rpc_handler,
@@ -2994,6 +3009,23 @@ impl Discovery {
             .blob_stream_handler
             .write()
             .map_err(|_| anyhow!("blob stream handler lock poisoned"))?;
+        *slot = handler;
+        Ok(())
+    }
+
+    /// Install or clear the callback invoked once for each connection, after
+    /// the first Identify on it is received and its permitted addresses are
+    /// registered with Kademlia. Repeated Identifies on the same connection
+    /// do not re-fire; every new connection fires once, also when an older
+    /// connection to the same peer is still open. Connections already
+    /// identified before the handler is installed are not reported. The
+    /// callback runs on the swarm driver task, so it must return promptly; do
+    /// real work on its own task.
+    pub fn set_peer_connect_handler(&self, handler: Option<PeerConnectHandler>) -> Result<()> {
+        let mut slot = self
+            .peer_connect_handler
+            .write()
+            .map_err(|_| anyhow!("peer connect handler lock poisoned"))?;
         *slot = handler;
         Ok(())
     }
@@ -4828,6 +4860,14 @@ struct Driver {
     /// execution from the swarm event loop — one slow job no longer stalls
     /// peer connectivity.
     relay_reply_tx: mpsc::Sender<(ResponseChannel<JobRelayResponse>, JobRelayResponse)>,
+    /// Fired once per connection, after the first Identify on it is received
+    /// and registered with Kademlia.
+    peer_connect_handler: Arc<std::sync::RwLock<Option<PeerConnectHandler>>>,
+    /// Open connections already reported to `peer_connect_handler`. An entry
+    /// is removed when its connection closes. Keyed by connection, not by
+    /// peer: a peer that restarts can reconnect while its dead connection
+    /// still looks open here, and that new connection must be reported.
+    peer_connect_notified: HashSet<ConnectionId>,
 }
 
 /// Local routes with explicit provenance, stored with the destination PeerId.
@@ -5194,6 +5234,7 @@ impl Driver {
         local_kademlia_addresses: LocalKademliaAddresses,
         peer_transport_metrics: Arc<RwLock<HashMap<PeerId, PeerTransportMetrics>>>,
         mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+        peer_connect_handler: Arc<std::sync::RwLock<Option<PeerConnectHandler>>>,
     ) {
         // SEC-06: channel for spawned relay-handler tasks to hand finished
         // responses back to the driver. Bounded; if it fills, the spawned
@@ -5226,6 +5267,8 @@ impl Driver {
             pending_relays: HashMap::new(),
             job_relay_handler: None,
             relay_reply_tx,
+            peer_connect_handler,
+            peer_connect_notified: HashSet::new(),
         };
 
         let mut operation_expiry = tokio::time::interval(Duration::from_millis(200));
@@ -5946,6 +5989,7 @@ impl Driver {
             } => {
                 self.connection_paths.remove(&connection_id);
                 self.ping_failures.remove(&connection_id);
+                self.peer_connect_notified.remove(&connection_id);
                 let best_remaining = self
                     .connection_paths
                     .values()
@@ -6044,7 +6088,11 @@ impl Driver {
 
     fn handle_identify_event(&mut self, event: identify::Event) {
         match event {
-            identify::Event::Received { peer_id, info, .. } => {
+            identify::Event::Received {
+                peer_id,
+                connection_id,
+                info,
+            } => {
                 self.track_observed_address(info.observed_addr);
                 for address in info.listen_addrs {
                     if !self.permits_peer_address(&address) {
@@ -6052,6 +6100,20 @@ impl Driver {
                     }
                     self.add_kademlia_address(peer_id, &address);
                     self.swarm.add_peer_address(peer_id, address);
+                }
+                // Notify once per connection, after Identify has registered
+                // the peer's addresses with Kademlia, so a republish pass can
+                // reach it. libp2p-identify re-sends Identify every 5 minutes
+                // and on pushes; those repeats are not new connections.
+                if self.peer_connect_notified.insert(connection_id) {
+                    let peer_connect = self
+                        .peer_connect_handler
+                        .read()
+                        .ok()
+                        .and_then(|slot| slot.as_ref().cloned());
+                    if let Some(handler) = peer_connect {
+                        handler(peer_id);
+                    }
                 }
             }
             identify::Event::Error { peer_id, error, .. } => {
