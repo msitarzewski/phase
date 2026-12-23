@@ -1400,10 +1400,14 @@ fn check_volume_access(
         if mount.is_empty() {
             continue;
         }
-        let path = Path::new(&mount);
-        if !path.is_absolute() || path == Path::new("/") {
+        // macOS `diskutil list -plist` always reports POSIX mount points.
+        // Validate POSIX syntax directly so the cross-platform unit test does
+        // not fail on Windows where `Path::new("/Volumes/...").is_absolute()`
+        // is false.
+        if !mount.starts_with('/') || mount.trim_start_matches('/').is_empty() {
             bail!("Refused unexpected USB mount point.");
         }
+        let path = Path::new(&mount);
         if let Err(err) = probe(path) {
             if err.kind() == std::io::ErrorKind::PermissionDenied {
                 bail!("macOS blocked access to this USB drive. Allow LUCID under System Settings → Privacy & Security → Files and Folders → Removable Volumes, then reopen LUCID and retry. No data was written.");
@@ -2102,6 +2106,13 @@ mod tests {
         );
         assert!(err.to_string().contains("Removable Volumes"));
         check_volume_access("<dict/>", |_| panic!("unmounted")).unwrap();
+        for bad in ["/", "///", "Volumes/Relative"] {
+            let bad_plist = format!("<key>MountPoint</key><string>{bad}</string>");
+            assert!(
+                check_volume_access(&bad_plist, |_| panic!("should reject {bad}")).is_err(),
+                "expected {bad:?} to be rejected"
+            );
+        }
     }
 
     fn build_synthetic_gpt_uefi_image(size_bytes: usize, label: &str) -> Vec<u8> {
