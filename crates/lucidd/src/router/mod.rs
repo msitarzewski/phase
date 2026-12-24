@@ -340,6 +340,88 @@ fn worker_dispatch_error(error: WorkerError) -> RouterError {
     }
 }
 
+/// Dispatch failures that mean "no capacity right now", not "broken":
+/// a full local queue, a worker at capacity, or a peer refusing busy.
+pub(crate) fn is_busy_dispatch_error(error: &RouterError) -> bool {
+    match error {
+        RouterError::Worker(WorkerError::Capacity) => true,
+        RouterError::Relay(reason) => reason.starts_with("peer refused: busy"),
+        _ => false,
+    }
+}
+
+/// Relay failures that a peer that answered reported back
+/// (`peer refused: ...`: a policy or authorization refusal, or a failure the
+/// peer hit while serving), not transport or local failures. A busy refusal
+/// is a retry signal and ranks separately. Ranked above transport failures
+/// during failover so an offline peer cannot hide them.
+fn is_peer_refusal(error: &RouterError) -> bool {
+    matches!(error, RouterError::Relay(reason) if reason.starts_with("peer refused: "))
+        && !is_busy_dispatch_error(error)
+}
+
+/// Pick the error to surface after every peer attempt failed before any
+/// output. Rank: busy (the caller retries on `503`), then any refusal from a
+/// peer that answered, then any other failure. Among equals the first
+/// attempt's error is kept.
+///
+/// When this node itself refused to dispatch to the first peer (for example
+/// its trust tier changed after routing), that local refusal ranks with the
+/// peer refusals, so a later peer's refusal does not replace it.
+fn select_failover_error(errors: Vec<RouterError>) -> RouterError {
+    errors
+        .into_iter()
+        .enumerate()
+        .min_by_key(|(index, error)| {
+            let first_attempt_local_refusal =
+                *index == 0 && matches!(error, RouterError::Refused { .. });
+            if is_busy_dispatch_error(error) {
+                0u8
+            } else if is_peer_refusal(error) || first_attempt_local_refusal {
+                1
+            } else {
+                2
+            }
+        })
+        .map(|(_, error)| error)
+        .expect("first error present")
+}
+
+/// Maximum characters kept for one attempt summary in the aggregated
+/// failover log line.
+const FAILOVER_LOG_REASON_MAX_CHARS: usize = 120;
+
+/// One attempt's error reduced to a log-safe, bounded summary. A remote peer
+/// controls the `Rejected` reason text, so the failover log lines never
+/// print that text raw: every peer refusal becomes a fixed label (`busy` or
+/// `peer refused`), and any other error text has control characters removed,
+/// whitespace collapsed, and length capped. (The HTTP handlers still log the
+/// one surfaced error as they did before.)
+fn failover_log_summary(error: &RouterError) -> String {
+    if is_busy_dispatch_error(error) {
+        return "busy".to_string();
+    }
+    if is_peer_refusal(error) {
+        return "peer refused".to_string();
+    }
+    let cleaned: String = error
+        .to_string()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= FAILOVER_LOG_REASON_MAX_CHARS {
+        collapsed
+    } else {
+        let mut bounded: String = collapsed
+            .chars()
+            .take(FAILOVER_LOG_REASON_MAX_CHARS)
+            .collect();
+        bounded.push('…');
+        bounded
+    }
+}
+
 impl RouteDecision {
     /// Short label suitable for the `X-Lucid-Routed-Via` response header.
     /// Returns `None` on `Refused` — the HTTP layer omits the header in
@@ -1970,6 +2052,7 @@ impl Router {
                         execution,
                     )),
                     Err(first_err) => {
+                        let mut errors = vec![first_err];
                         for (index, fb) in fallback_peers.iter().enumerate() {
                             if self.peer_tier(fb, &self.authorized_issuers())
                                 != Some(PeerTier::TrustedCircle)
@@ -1991,11 +2074,25 @@ impl Router {
                                     );
                                 }
                                 Err(e) => {
-                                    warn!(peer = %fb, error = %e, "fallback peer also failed")
+                                    warn!(
+                                        peer = %fb,
+                                        error = %failover_log_summary(&e),
+                                        "fallback peer also failed"
+                                    );
+                                    errors.push(e);
                                 }
                             }
                         }
-                        Err(first_err)
+                        let reasons: Vec<String> =
+                            errors.iter().map(failover_log_summary).collect();
+                        let final_error = select_failover_error(errors);
+                        warn!(
+                            attempts = reasons.len(),
+                            reasons = %reasons.join(" | "),
+                            error = %failover_log_summary(&final_error),
+                            "all peer attempts failed; surfacing the final dispatch error"
+                        );
+                        Err(final_error)
                     }
                 }
             }
@@ -4180,10 +4277,14 @@ fn validate_remote_embedding_input(input: &[String]) -> Result<usize, String> {
     Ok(total_chars)
 }
 
+/// Relay refusal for a model file that this peer does not offer because it
+/// is larger than the peer's memory.
+const LOCAL_UNFIT_RELAY_REFUSAL: &str = "this peer does not offer this model";
+
 /// Validate an inbound relay job and admit it to an execution slot.
 ///
 /// Admission order: decode + manifest verification → authorization →
-/// size/token/tool bounds → model check → policy → slot admission
+/// size/token/tool bounds → model check → policy → fit limit → slot admission
 /// (`admit_slot`) → replay-cache admission. Replay admission runs last so a
 /// request refused as busy never consumes its replay entry and can be
 /// retried, and so nothing that fails validation ever holds a slot.
@@ -4296,6 +4397,16 @@ async fn prepare_inbound_relay<S>(
         return Err("model not approved for public donation".into());
     }
     inbound_policy_allows(context, tier, &local_model.model_id)?;
+    // Checked after authorization and policy, and with no detail: the fixed
+    // text gives a caller no file size and no memory figure.
+    if context
+        .registry
+        .local_unfit_reason(&requested_cid)
+        .await
+        .is_some()
+    {
+        return Err(LOCAL_UNFIT_RELAY_REFUSAL.to_string());
+    }
 
     let model_id = local_model.model_id.clone();
     let caller = match tier {

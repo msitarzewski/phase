@@ -24,6 +24,11 @@ path = "src/lib.rs"
 name = "lucidd"
 path = "src/main.rs"
 
+[[test]]
+name = "fake_ggml_rpc_server"
+path = "tests/fake_ggml_rpc_server.rs"
+harness = false
+
 [dependencies]
 phase-protocol = { path = "../phase-protocol" }
 lumend = { path = "../lumend" }
@@ -85,6 +90,15 @@ zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# Kill-on-close Job Object lifeline for the managed ggml-rpc-server.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "fs", "io-util", "sync", "time", "macros", "process", "signal", "test-util"] }

@@ -4011,6 +4011,314 @@ fn a_peer_queue_timeout_is_recorded_as_load_not_a_transport_fault() {
     );
 }
 
+// --- peer failover error ranking ---------------------------------------
+
+/// The first peer's transport error must not hide later busy refusals:
+/// when any attempt said busy, the caller sees a busy error (HTTP 503).
+#[test]
+fn failover_with_any_busy_attempt_surfaces_busy() {
+    // Real wire text: a serving peer sends `QueueRejection::QueueFull` as the
+    // `Rejected` reason (`queue::QUEUE_FULL_REASON`), and the requester
+    // prefixes `peer refused: `.
+    let busy = format!("peer refused: {}", queue::QUEUE_FULL_REASON);
+    let err = select_failover_error(vec![
+        RouterError::Relay("open live relay: connection reset by peer".into()),
+        RouterError::Relay(busy.clone()),
+        RouterError::Relay(busy.clone()),
+    ]);
+    assert!(is_busy_dispatch_error(&err), "expected busy, got {err}");
+    assert!(
+        matches!(&err, RouterError::Relay(reason) if reason.contains("peer refused: busy")),
+        "the busy attempt itself must be surfaced: {err}"
+    );
+
+    // Order does not matter: a busy refusal first still wins.
+    let err = select_failover_error(vec![
+        RouterError::Relay(busy),
+        RouterError::Relay("open live relay: connection reset by peer".into()),
+    ]);
+    assert!(is_busy_dispatch_error(&err), "expected busy, got {err}");
+}
+
+/// A dial failure or offline peer is a transport error, never "busy": the
+/// original attempt error is surfaced so clients can tell a dead peer from
+/// queue saturation.
+#[test]
+fn failover_offline_peer_is_not_relabelled_busy() {
+    let offline = "open live relay: dial failed: connection refused";
+    let err = select_failover_error(vec![RouterError::Relay(offline.into())]);
+    assert!(
+        !is_busy_dispatch_error(&err),
+        "an offline peer must not become busy: {err}"
+    );
+    assert!(
+        matches!(&err, RouterError::Relay(reason) if reason == offline),
+        "the offline error must be surfaced unchanged: {err}"
+    );
+
+    // Every attempt failing in the pre-first-frame window stays a transport
+    // failure too; the first attempt's error is kept.
+    let first = "open live relay: write live relay open envelope: broken pipe";
+    let err = select_failover_error(vec![
+        RouterError::Relay(first.into()),
+        RouterError::Relay("live relay decision: read live relay frame length".into()),
+    ]);
+    assert!(
+        !is_busy_dispatch_error(&err),
+        "pre-frame transport failures must not become busy: {err}"
+    );
+    assert!(
+        matches!(&err, RouterError::Relay(reason) if reason == first),
+        "the first transport error must be surfaced unchanged: {err}"
+    );
+}
+
+/// A remote peer controls the `Rejected` reason text. A reason that merely
+/// contains relay-open wording must not be relabelled busy. (A peer that
+/// sends the real busy reason is busy, by design.)
+#[test]
+fn failover_relay_open_wording_in_a_refusal_is_not_busy() {
+    for spoof in [
+        "peer refused: open live relay please retry",
+        "peer refused: read live relay frame length is 4",
+        "peer refused: write live relay open envelope later",
+    ] {
+        let err = select_failover_error(vec![RouterError::Relay(spoof.into())]);
+        assert!(
+            !is_busy_dispatch_error(&err),
+            "relay-open wording in a refusal must not become busy: {err}"
+        );
+        assert!(
+            matches!(&err, RouterError::Relay(reason) if reason == spoof),
+            "the peer's refusal must be kept as sent: {err}"
+        );
+    }
+
+    // A peer-chosen text is still a refusal from a peer that answered, so it
+    // may outrank an offline peer's transport error — but never as busy.
+    let spoof = "peer refused: open live relay please retry";
+    let err = select_failover_error(vec![
+        RouterError::Relay("open live relay: connection reset by peer".into()),
+        RouterError::Relay(spoof.into()),
+    ]);
+    assert!(
+        matches!(&err, RouterError::Relay(reason) if reason == spoof),
+        "spoofed refusal may only rank as a refusal: {err}"
+    );
+    assert!(
+        !is_busy_dispatch_error(&err),
+        "relay-open wording in a refusal must not become busy: {err}"
+    );
+}
+
+/// Any explicit refusal from a peer that answered outranks an earlier (or
+/// later) offline peer's transport error. These are the real first-admission
+/// refusals the serving side sends in a `Rejected` frame; some carry a
+/// `policy: ` prefix.
+#[test]
+fn failover_peer_refusal_outranks_transport() {
+    // `Rejected { reason }` carries the raw `prepare_inbound_relay` error:
+    // `pause_reason_string`, `providing_allowed`, `authorize_inbound_submitter`.
+    assert_eq!(
+        pause_reason_string(&PauseReason::ModelNotInAllowlist {
+            model_id: "qwen3-mini".into(),
+        }),
+        "model 'qwen3-mini' not in operator allowlist"
+    );
+    let transport = "open live relay: connection reset by peer";
+    let allowlist = "peer refused: model 'qwen3-mini' not in operator allowlist";
+    let compute_sharing = "peer refused: compute sharing is disabled on this node";
+    let auth = "peer refused: submitter not authorized or signer does not match delivering PeerId";
+    let queued_policy = "peer refused: policy: remote max_tokens ceiling changed";
+
+    for refusal in [allowlist, compute_sharing, auth, queued_policy] {
+        for errors in [[transport, refusal], [refusal, transport]] {
+            let err = select_failover_error(
+                errors
+                    .iter()
+                    .map(|reason| RouterError::Relay((*reason).into()))
+                    .collect(),
+            );
+            assert!(
+                matches!(&err, RouterError::Relay(reason) if reason == refusal),
+                "expected {refusal}, got {err}"
+            );
+            assert!(!is_busy_dispatch_error(&err), "must not become busy: {err}");
+        }
+    }
+
+    // A local refusal on a later attempt (such as a trust-tier change) is
+    // not a peer refusal; it stays tied with the transport error, so the
+    // first attempt is kept.
+    let err = select_failover_error(vec![
+        RouterError::Relay(transport.into()),
+        RouterError::Refused {
+            reason: "peer trust tier changed before dispatch".into(),
+        },
+    ]);
+    assert!(
+        matches!(&err, RouterError::Relay(reason) if reason == transport),
+        "local refusal must not outrank the first transport error: {err}"
+    );
+}
+
+/// When this node refused to dispatch to the first peer, a later peer's
+/// refusal does not replace that local refusal. Busy still wins.
+#[test]
+fn failover_first_attempt_local_refusal_is_not_replaced_by_a_peer_refusal() {
+    let local_reason = "peer trust tier changed before dispatch";
+    let local = || RouterError::Refused {
+        reason: local_reason.into(),
+    };
+    let peer_refusal = "peer refused: compute sharing is disabled on this node";
+
+    let err = select_failover_error(vec![local(), RouterError::Relay(peer_refusal.into())]);
+    assert!(
+        matches!(&err, RouterError::Refused { reason } if reason == local_reason),
+        "the local refusal of the first attempt must be kept: {err}"
+    );
+
+    let busy = format!("peer refused: {}", queue::QUEUE_FULL_REASON);
+    let err = select_failover_error(vec![local(), RouterError::Relay(busy)]);
+    assert!(is_busy_dispatch_error(&err), "busy still wins: {err}");
+}
+
+/// Busy outranks any other peer refusal in either order.
+#[test]
+fn failover_busy_outranks_peer_refusal() {
+    let busy = format!("peer refused: {}", queue::QUEUE_FULL_REASON);
+    let auth = "peer refused: submitter not authorized or signer does not match delivering PeerId";
+    let allowlist = "peer refused: model 'qwen3-mini' not in operator allowlist";
+    let compute_sharing = "peer refused: compute sharing is disabled on this node";
+
+    for refusal in [auth, allowlist, compute_sharing] {
+        for errors in [[refusal, busy.as_str()], [busy.as_str(), refusal]] {
+            let err = select_failover_error(
+                errors
+                    .iter()
+                    .map(|reason| RouterError::Relay((*reason).into()))
+                    .collect(),
+            );
+            assert!(
+                matches!(&err, RouterError::Relay(reason) if reason == &busy),
+                "expected {busy}, got {err}"
+            );
+            assert!(is_busy_dispatch_error(&err), "expected busy, got {err}");
+        }
+    }
+}
+
+/// The aggregated failover log line never carries raw remote text: refusal
+/// categories become fixed labels, and remaining errors are sanitized
+/// (no control characters) and bounded in length.
+#[test]
+fn failover_log_summary_sanitizes_and_bounds_remote_text() {
+    let busy = RouterError::Relay(format!(
+        "peer refused: {} {}",
+        queue::QUEUE_FULL_REASON,
+        "x".repeat(500)
+    ));
+    assert_eq!(failover_log_summary(&busy), "busy");
+
+    // Every peer refusal becomes one fixed label, whatever the peer chose to
+    // put in the reason.
+    for refusal in [
+        "peer refused: submitter not authorized or signer does not match delivering PeerId",
+        "peer refused: model 'qwen3-mini' not in operator allowlist",
+        "peer refused: compute sharing is disabled on this node",
+        "peer refused: policy: secret operator detail",
+        "peer refused: spoof\n\u{1b}[31mraw",
+    ] {
+        assert_eq!(
+            failover_log_summary(&RouterError::Relay(refusal.into())),
+            "peer refused",
+            "{refusal:?}"
+        );
+    }
+
+    // A local refusal keeps its own (safe) reason instead of a peer label.
+    let local = RouterError::Refused {
+        reason: "peer trust tier changed before dispatch".into(),
+    };
+    assert_eq!(
+        failover_log_summary(&local),
+        "router refused: peer trust tier changed before dispatch"
+    );
+
+    // Control characters inside the retained window must be stripped
+    // themselves, not truncated away.
+    for (raw, expected) in [
+        (
+            "open live relay: bad\nline",
+            "peer relay error: open live relay: bad line",
+        ),
+        (
+            "open live relay: bad\u{7}bell",
+            "peer relay error: open live relay: bad bell",
+        ),
+        (
+            "open live relay: bad\u{1b}[31mred",
+            "peer relay error: open live relay: bad [31mred",
+        ),
+    ] {
+        let summary = failover_log_summary(&RouterError::Relay(raw.into()));
+        assert_eq!(summary, expected);
+        assert!(
+            !summary.chars().any(char::is_control),
+            "control characters must be removed: {summary:?}"
+        );
+    }
+
+    let long = RouterError::Relay(format!(
+        "open live relay: bad\n\u{7}\u{1b}[31m{}\ntail",
+        "a".repeat(500)
+    ));
+    let summary = failover_log_summary(&long);
+    assert!(
+        summary.chars().count() <= FAILOVER_LOG_REASON_MAX_CHARS + 1,
+        "summary must be bounded: {summary}"
+    );
+    assert!(
+        summary.ends_with('…'),
+        "long text must be truncated: {summary}"
+    );
+    assert!(
+        !summary.chars().any(char::is_control),
+        "control characters must be removed: {summary:?}"
+    );
+    assert!(
+        !summary.contains("tail"),
+        "text past the cap must be dropped: {summary}"
+    );
+
+    // Multi-byte characters at or past the cap must not panic and must stay
+    // inside the character bound.
+    let accents = RouterError::Relay(format!("open live relay: {}", "é".repeat(200)));
+    let summary = failover_log_summary(&accents);
+    assert!(
+        summary.chars().count() <= FAILOVER_LOG_REASON_MAX_CHARS + 1,
+        "summary must be bounded: {summary:?}"
+    );
+    assert!(
+        summary.ends_with('…'),
+        "long text must be truncated: {summary:?}"
+    );
+    assert!(
+        !summary.chars().any(char::is_control),
+        "control characters must be removed: {summary:?}"
+    );
+
+    // "peer relay error: " is 18 chars, so 101 'a's put the emoji at char 120,
+    // right on the cut.
+    let emoji = RouterError::Relay(format!("{}😀tail", "a".repeat(101)));
+    let summary = failover_log_summary(&emoji);
+    assert_eq!(summary.chars().count(), FAILOVER_LOG_REASON_MAX_CHARS + 1);
+    assert!(
+        summary.ends_with("😀…"),
+        "an emoji at the cut must be kept whole: {summary:?}"
+    );
+}
+
 // --- Admission is re-checked after a queue wait --------------------------
 
 /// Drain a relay run to its last frame, which must be a pre-dispatch
@@ -5138,4 +5446,88 @@ async fn capability_public_bridge_only_catalog_and_receipt_round_trip() {
     assert!(router.remote_capabilities().await.is_empty());
     callback_task.abort();
     }).await.expect("capability integration deadline");
+}
+
+// --- Models larger than this computer's memory -------------------------
+
+const FIT_GIB: u64 = 1 << 30;
+
+/// The fit limit is about what this node offers to the network. The owner's
+/// own requests route exactly as before.
+#[tokio::test]
+async fn a_local_request_still_routes_local_for_a_model_over_the_fit_limit() {
+    let (router, registry) = make_router_with_local_model().await;
+    let cid = ModelCid([1; 32]);
+    registry
+        .register_installed_content_for_tests("qwen3-mini", cid, 40 * FIT_GIB)
+        .await
+        .unwrap();
+    registry.set_local_fit_limit(16 * FIT_GIB).await;
+    assert!(registry.local_unfit_reason(&cid).await.is_some());
+
+    for requested in ["qwen3-mini".to_string(), cid.to_hex()] {
+        for local_only in [false, true] {
+            let (decision, routed_cid) = router.route_with_cid(&requested, local_only).await;
+            assert!(
+                matches!(decision.via, RouteVia::Local),
+                "{:?}",
+                decision.via
+            );
+            assert_eq!(routed_cid, Some(cid));
+        }
+        assert!(router
+            .ready_chat_model(&requested, false, false)
+            .await
+            .is_some());
+    }
+}
+
+#[tokio::test]
+async fn relay_refuses_a_model_over_the_fit_limit_without_dispatch_or_detail() {
+    let spy = SpyWorker::new();
+    let worker: Arc<dyn DynWorker> = Arc::new(spy.clone());
+    let registry = registry_with_model("qwen3-mini").await;
+    let cid = ModelCid([1; 32]);
+    registry
+        .register_installed_content_for_tests("qwen3-mini", cid, 40 * FIT_GIB)
+        .await
+        .unwrap();
+    let policy = Arc::new(PolicyEngine::new_for_tests(
+        PolicyConfig {
+            allow_unauthenticated_jobs: true,
+            ..PolicyConfig::default()
+        },
+        PolicyState::default(),
+    ));
+    let handler = make_inbound_relay_handler(worker, registry.clone(), policy);
+    let client = NodeIdentity::generate();
+    let manifest = inference_manifest(&client, &cid.to_hex(), None);
+    let body = serde_json::to_vec(&manifest).unwrap();
+
+    registry.set_local_fit_limit(16 * FIT_GIB).await;
+    match handler(PeerId::random(), body).await {
+        JobRelayResponse::Err { reason } => {
+            assert_eq!(reason, "this peer does not offer this model");
+        }
+        other => panic!("expected a fit refusal, got {other:?}"),
+    }
+    assert_eq!(
+        spy.call_count(),
+        0,
+        "a model that is not offered must not dispatch"
+    );
+
+    // Control: with no limit the same peer accepts the same model.
+    registry.set_local_fit_limit(0).await;
+    let manifest = inference_manifest(&NodeIdentity::generate(), &cid.to_hex(), None);
+    let response = handler(PeerId::random(), serde_json::to_vec(&manifest).unwrap()).await;
+    assert!(
+        !matches!(&response, JobRelayResponse::Err { reason } if reason == LOCAL_UNFIT_RELAY_REFUSAL),
+        "{response:?}"
+    );
+    assert_eq!(
+        spy.call_count(),
+        1,
+        "control: the job is dispatched with no limit"
+    );
 }

@@ -3189,10 +3189,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let probe_cache = cached_probe.clone();
         let probe_store = node_config_store.clone();
+        // Only a node that runs every model by itself gets a fit limit. With
+        // a slice quorum, RPC offload or a manual split, those decide.
+        let fit_registry = (cluster_quorum.is_none()
+            && !local_worker_uses_rpc_offload
+            && effective_tensor_split.is_none())
+        .then(|| registry.clone());
         tokio::spawn(async move {
             let cfg = probe_store.snapshot();
             let result = lucidd::runtime_manager::probe_system(&cfg).await;
+            let hardware = result.hardware.clone();
             *probe_cache.write().await = Some(result);
+            if let Some(registry) = fit_registry {
+                let hardware = &hardware;
+                registry
+                    .set_local_fit_limit(lucidd::registry::local_fit_limit_bytes(
+                        hardware.total_memory_bytes,
+                        &hardware.gpu_backend,
+                        hardware.gpu_vram_bytes,
+                        hardware.gpu_count,
+                    ))
+                    .await;
+            }
         });
     }
 
