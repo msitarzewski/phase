@@ -4277,10 +4277,14 @@ fn validate_remote_embedding_input(input: &[String]) -> Result<usize, String> {
     Ok(total_chars)
 }
 
+/// Relay refusal for a model file that this peer does not offer because it
+/// is larger than the peer's memory.
+const LOCAL_UNFIT_RELAY_REFUSAL: &str = "this peer does not offer this model";
+
 /// Validate an inbound relay job and admit it to an execution slot.
 ///
 /// Admission order: decode + manifest verification → authorization →
-/// size/token/tool bounds → model check → policy → slot admission
+/// size/token/tool bounds → model check → policy → fit limit → slot admission
 /// (`admit_slot`) → replay-cache admission. Replay admission runs last so a
 /// request refused as busy never consumes its replay entry and can be
 /// retried, and so nothing that fails validation ever holds a slot.
@@ -4393,6 +4397,16 @@ async fn prepare_inbound_relay<S>(
         return Err("model not approved for public donation".into());
     }
     inbound_policy_allows(context, tier, &local_model.model_id)?;
+    // Checked after authorization and policy, and with no detail: the fixed
+    // text gives a caller no file size and no memory figure.
+    if context
+        .registry
+        .local_unfit_reason(&requested_cid)
+        .await
+        .is_some()
+    {
+        return Err(LOCAL_UNFIT_RELAY_REFUSAL.to_string());
+    }
 
     let model_id = local_model.model_id.clone();
     let caller = match tier {

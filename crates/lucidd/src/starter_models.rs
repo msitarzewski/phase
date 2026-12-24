@@ -1734,6 +1734,87 @@ mod tests {
         assert!(tmp.exists());
     }
 
+    /// Every starter this code recommends for a computer is still offered by
+    /// the registry on that computer: the fit limit never withholds it.
+    #[tokio::test]
+    async fn every_recommended_starter_is_offered_on_its_hardware() {
+        const GIB: u64 = 1 << 30;
+        // (name, backend, system memory GiB, memory per card GiB, cards)
+        let profiles: [(&str, &str, u64, Option<u64>, u32); 12] = [
+            ("8 GB Mac", "metal", 8, None, 1),
+            ("16 GB Mac", "metal", 16, None, 1),
+            ("24 GB Mac", "metal", 24, None, 1),
+            ("32 GB Mac", "metal", 32, None, 1),
+            ("36 GB Mac", "metal", 36, None, 1),
+            ("64 GB Mac", "metal", 64, None, 1),
+            ("8 GB GPU", "cuda", 16, Some(8), 1),
+            ("12 GB GPU", "cuda", 32, Some(12), 1),
+            ("16 GB GPU", "vulkan", 32, Some(16), 1),
+            ("24 GB GPU", "cuda", 64, Some(24), 1),
+            ("16 GB CPU", "cpu", 16, None, 0),
+            ("32 GB CPU", "cpu", 32, None, 0),
+        ];
+        for (index, (name, backend, memory_gib, vram_gib, gpu_count)) in
+            profiles.into_iter().enumerate()
+        {
+            let memory = memory_gib * GIB;
+            let vram = vram_gib.map(|gib| gib * GIB);
+            // The same figure `probe_hardware_blocking` reports as
+            // `recommended_max_model_bytes`.
+            let recommended_max = match backend {
+                "metal" => (memory as f64 * 0.65) as u64,
+                "cuda" | "vulkan" => vram
+                    .map(|v| (v as f64 * 0.80) as u64)
+                    .unwrap_or((memory as f64 * 0.50) as u64),
+                _ => (memory as f64 * 0.50) as u64,
+            };
+            let limit = crate::registry::local_fit_limit_bytes(memory, backend, vram, gpu_count);
+            // Control: the check is on for every Mac profile, so the loop
+            // below does test the limit there.
+            assert_eq!(limit > 0, backend == "metal", "{name}");
+            if limit > 0 {
+                let registry = crate::registry::ModelRegistry::new(
+                    phase_identity::NodeIdentity::generate(),
+                    std::sync::Arc::new(NullDht),
+                );
+                registry.set_local_fit_limit(limit).await;
+                let cid = crate::registry::ModelCid([0xEE; 32]);
+                registry
+                    .register_installed_content_for_tests("one-byte-over", cid, limit + 1)
+                    .await
+                    .unwrap();
+                assert!(
+                    registry.local_unfit_reason(&cid).await.is_some(),
+                    "{name}: control: a file one byte over the limit is withheld"
+                );
+            }
+            for (disk_index, free_disk_bytes) in [0, 500 * GIB].into_iter().enumerate() {
+                let pick = recommend(DeviceCapacity {
+                    local_model_bytes: recommended_max,
+                    pool_bytes: 0,
+                    free_disk_bytes,
+                });
+                let registry = crate::registry::ModelRegistry::new(
+                    phase_identity::NodeIdentity::generate(),
+                    std::sync::Arc::new(NullDht),
+                );
+                registry.set_local_fit_limit(limit).await;
+                let cid = crate::registry::ModelCid([(index * 2 + disk_index) as u8 + 1; 32]);
+                registry
+                    .register_installed_content_for_tests(pick.id, cid, pick.total_bytes())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    registry.local_unfit_reason(&cid).await,
+                    None,
+                    "{name}: recommended starter {} ({} bytes) is withheld under the {limit} byte limit",
+                    pick.id,
+                    pick.total_bytes()
+                );
+            }
+        }
+    }
+
     #[test]
     fn fit_badges_and_recommendation_follow_device_capacity() {
         const GIB: u64 = 1 << 30;
