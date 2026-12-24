@@ -1,12 +1,20 @@
 # Active Context: Current Sprint
 
-**Last Updated**: 2026-12-22
-**Sprint**: **`LUCID v0.3.9` Stable Release (`3054b66`) & Live Phase Boot Production Keys / US & EU Mirrors**
-**Status**: **Signed, dual-arch Apple-notarized, Azure-signed `LUCID v0.3.9` (`3054b66`) is published live on GitHub Releases (`13` assets + unified `SHA256SUMS.txt`), BOTH Phase Boot production HTTPS mirrors (`https://boot.phasebased.net` + `https://eu.boot.phasebased.net`) are live and cryptographically verified (2-of-2 Ed25519 `/v1/time`, generation 1 `x86_64` signed release, `PHASE_BOOT_RELEASE_ED25519_PUBKEY` embedded in `v0.3.9` Desktop), BOTH US East and EU Frankfurt web gateways are upgraded to SHA-256-verified `lucidd 0.3.9` (`identity.key` preserved unchanged), and notarized `v0.3.9` is installed locally.**
+**Last Updated**: 2026-12-24
+**Sprint**: **Post-`v0.3.9` Community PRs (`#24`/`#25`/`#26`/`#28`/`#29`), Tri-Model Hardening (`8cf9eeb`), Zero-Touch Phase Boot Ops (`16bb7d9`) & Site/README Refresh**
+**Status**: **`LUCID v0.3.9` (`3054b66`) is live on GitHub Releases (`13` assets) with BOTH Phase Boot production mirrors (`https://boot.phasebased.net` + `https://eu.boot.phasebased.net`) live and fully automated end-to-end (`16bb7d9`: Keychain + encrypted iCloud backup + daily `launchd` auto-maintainer + daily GitHub Actions + Hermes watchdog on `pipx` + quarterly Calendar failsafe). All 5 of Scott's rebuilt PRs (`#24`, `#25`, `#26`, `#28`, `#29`) are approved and squash-merged onto `main` after tri-model re-audit, hardened in `8cf9eeb` (**6/6 CI green**, **887/887** `lucidd`, **90/90** `phase-net`), and `README.md` + `phasebased.net` (`site/` + `llms.txt`) are refreshed to `v0.3.9`.**
 
 ---
 
 ## Current Focus
+
+### Community PRs Merged, Tri-Model Hardening & Zero-Touch Phase Boot Ops (`16bb7d9` → `8cf9eeb`, 2026-12-23 → 2026-12-24)
+
+- **Task Record:** [261224_prs-merged-and-hardening.md](tasks/2026-12/261224_prs-merged-and-hardening.md)
+- **Zero-Touch Phase Boot Ops (`16bb7d9`, `e533620`):** Synced `scripts/setup-cloud-relay.sh` (`phase-boot-mirror` static user + `0600` `/etc/phase-boot/private/time.pem`), added `boot/scripts/sign-release.py check-mirrors`, wired daily public-key-only `check-phase-boot-mirrors` into `.github/workflows/runtime-maintenance.yml` (run `51384279166` green), moved private keys to macOS Keychain + encrypted iCloud Drive backup (plaintext PEMs scrubbed), installed daily `launchd` auto-maintainer (`net.phasebased.phase-boot-ops`), Hermes watchdog on `pipx`, and quarterly Calendar failsafe.
+- **PRs `#24`, `#25`, `#26`, `#28`, `#29` Merged & Hardened (`67911b4` → `8cf9eeb`):** Re-audited across AGY, Codex GPT-6.3-Astra, and Claude Opus 5.6; directed Scott's 5 private security findings from withdrawn `#27` to GitHub Private Vulnerability Reporting; squash-merged all 5 PRs; shipped `8cf9eeb` (off-driver `mpsc::channel(64)` in `PeerRepublisher`, `dht_publish_gate` + `request_public_catalog_refresh()` in `set_local_fit_limit`, queued-inbound fit re-check, same-ms `SignedCatalog` `>=`, `"busy"` word boundary, strictly bounded `run_bounded_command` pipe drain, bounded fallback RPC kill wait — **6/6 CI green** on `51524467888`).
+- **Website & README Refresh:** Updated `README.md`, `site/pages/index.html`, `site/pages/research.html`, `site/help/install.md`, and `scripts/build_site.py` (`llms.txt`/`llms-full.txt`) to `v0.3.9`, `llama.cpp b13526`, Intel Mac, full MCP `2026-07-28`, and live Phase Boot US/EU mirrors.
+- **Next Active Tracks:** Watch for Scott's GitHub PVR advisory from `#27`; next feature release (`v0.3.10` / `v0.4.0`) carrying the merged Windows/fit/re-announce/failover improvements; Cross-Gateway Load Heartbeats; Phase Boot Secure Boot UKI signing enrollment & bare-metal ARM64.
 
 ### `LUCID v0.3.9` Stable Release & Live Phase Boot Mirrors (`3ee48af` → `3054b66`, 2026-12-22)
 

@@ -33,15 +33,15 @@ See [site/help/install.md](site/help/install.md) for checksum verification, offl
 
 ## The three flagships
 
-### LUCID — Private AI inference, Capability Mesh & GPU pooling (Shipping in `v0.3.0` · AGPL-3.0-or-later)
+### LUCID — Private AI inference, Capability Mesh & GPU pooling (Shipping in `v0.3.9` · AGPL-3.0-or-later)
 
 Personal, private, powerful AI on your own machines and across friends or teams you explicitly invite — running locally or pooled across heterogeneous GPUs without accounts or cloud middlemen.
 
-- **Trusted-Circle GPU pooling:** Automatic Discrete Slice Quorum over Noise-encrypted `/phase/capacity-offer/1.0.0`, trusted-source slice hydration (`/phase/shard-hydrate/1.0.0`), wire-deduplicated `/phase/shard-rpc/2.0.0`, and slice-planned RPC pre-eviction powered by SHA-256-pinned `llama.cpp b12977` (Metal, CUDA, ROCm, Vulkan, CPU) plus Apple Silicon `MLX`. Includes automatic 10-minute idle unload and macOS AC-power sleep protection (`AcSleepGuard`).
-- **Chat-first workspace, Context Management, Multimodal Vision & Activity Monitor:** Full-window Chat with Chat Folders, live calibrated Context Gauge (`75%`/`90%`), non-destructive `/compact` summarization (untrusted-history isolation), old-image pruning, pre-flight & tool-loop guard, configurable `1K–16K` local reply limits with `Continue` (`8192` strict remote peer cap), automatic `mmproj` discovery, Vision badges, screenshot drag-and-drop/`Cmd+V`, offline Markdown/KaTeX/Mermaid/HTML rendering, collapsible `<think>` traces, fair FIFO Prompt Queue, `8K-256K` context + `q8_0` KV cache, and a compact Pin-able **Activity Monitor** (`Metrics | Flow`) with strictly metadata-only telemetry.
-- **MCP `2026-07-28`, Browser Auto-Launcher & Managed Node.js LTS:** Built-in visual Stdio MCP host with receipt-verified Tool Approval Cards, cross-platform Chromium/Edge/Brave Web Browser CDP auto-launcher, built-in Tor `.onion` DuckDuckGo search & local folder tools, and an optional compile-time SHA-256-verified portable **Node.js `v24.23.0` LTS** runtime ([docs/managed-runtimes.md](docs/managed-runtimes.md)).
+- **Trusted-Circle GPU pooling & Pinned Keep-Warm:** Automatic Discrete Slice Quorum over Noise-encrypted `/phase/capacity-offer/1.0.0`, trusted-source slice hydration (`/phase/shard-hydrate/1.0.0`), wire-deduplicated `/phase/shard-rpc/2.0.0`, and slice-planned RPC pre-eviction powered by SHA-256-pinned `llama.cpp b13526` (Mistral 5 Nano + non-breaking `b12977` legacy compatibility across Metal, CUDA, ROCm, Vulkan, CPU) plus Apple Silicon `MLX` and native Windows Job Object RPC supervision. Supports `pinned_cluster_models` (**Keep Warm**, cap 8) with non-preempting idle admission, automatic 10-minute idle unload for unpinned models, and macOS AC-power sleep protection (`AcSleepGuard`).
+- **Chat-first workspace, Context Management, Multimodal Vision, Discover for Me & Activity Monitor:** Full-window Chat with Chat Folders, 283 Agency Agents `$typeahead`, opt-in **Discover for me** read-only local engine & GGUF model discovery (LM Studio, Ollama, HuggingFace Hub, `llama.cpp`, Jan, GPT4All, Downloads), zero-copy APFS/reflink model imports, live calibrated Context Gauge (`75%`/`90%`), non-destructive `/compact` summarization, configurable `1K–16K` local reply limits with `Continue` (`8192` strict remote peer cap), automatic `mmproj` discovery, Vision badges, screenshot drag-and-drop/`Cmd+V`, offline Markdown/KaTeX/Mermaid/HTML rendering, collapsible `<think>` traces, fair FIFO Prompt Queue, `8K-256K` context + `q8_0` KV cache, and a compact Pin-able **Activity Monitor** (`Flow | Metrics`) with round-trip time charting and metadata-only telemetry.
+- **Full MCP `2026-07-28`, Browser Auto-Launcher & Managed Node.js LTS:** Visual Stdio + Streamable HTTP MCP host with **OAuth 2.1** (PKCE `S256`, PRM, CIMD/DCR), **Resources & Prompts**, interactive **MRTR Elicitation**, receipt-verified Tool Approval Cards, cross-platform Chromium/Edge/Brave Web Browser CDP auto-launcher, built-in Tor `.onion` DuckDuckGo search & local folder tools, and an optional compile-time SHA-256-verified portable **Node.js `v24.23.0` LTS** runtime ([docs/managed-runtimes.md](docs/managed-runtimes.md)).
 - **Drop-in Ollama & OpenAI `/v1` APIs:** Speaks both `/api/*` and `/v1/chat/completions` (streaming, vision, native tool calling) on loopback (`127.0.0.1:11435` Desktop / `127.0.0.1:11434` CLI) for Open WebUI, Pi, OpenCode, and Hermes — verifying signed Ed25519 receipts on every remote reply.
-- **Default-deny circles, operator guardrails & native Tor/TailsOS mode:** Serving is off by default (`providing_enabled = false`); hot-reloadable `policy.toml` enforces battery, thermal, schedule, and concurrency limits; native zero-`unsafe` `--tor-socks5` and v3 `.onion` routing support TailsOS join-only workflows.
+- **Default-deny circles, verified Phase Boot USB creator & native Tor/TailsOS mode:** Serving is off by default (`providing_enabled = false`); hot-reloadable `policy.toml` enforces battery, thermal, schedule, and concurrency limits; native zero-`unsafe` `--tor-socks5` and v3 `.onion` routing support TailsOS join-only workflows; and **File → Create Boot Image…** downloads and flashes Ed25519-verified **Phase Boot** USB images directly from live US/EU mirrors (`https://boot.phasebased.net` & `https://eu.boot.phasebased.net`).
 - Also surfaces **LUMEN** image generation right inside LUCID Desktop's clean interface.
 
 ### LUMEN — Decentralized image generation & editing (Shipping in `v0.3.0` · Opt-in)
@@ -55,7 +55,7 @@ Decentralized, verifiable diffusion and image editing built on the Phase substra
 
 Sandboxed, verifiable WebAssembly execution built as an equal-citizen Phase node (`crates/plasm`, `#![deny(unsafe_code)]`) alongside LUCID, plus default-deny Trusted Circle WASM sharing (`share_wasm = false` by default, `plasmd circle` CLI, independent CPU pool, pre-approved local CID allowlist, live revocation, and Tor/Windows fail-closed guards; merged at `79af763` and **verified 7/7 live across two physical Macs** via `scripts/plasm-circle-two-host.sh`).
 
-- **Sandboxed Wasmtime runtime:** `plasmd` (`compute`, `circle`, `serve`) + `WasmtimeWorker` (Wasmtime 36 LTS with shared engine/module cache, default-deny admission, and `StoreLimits`) implements `phase-protocol::Worker` for `JobSpec::Wasm` workloads, paired with `phase-discover`, `phase-verify`, and `phase-fetch` boot helpers (`boot/` Phase Boot Step 1 renewal & daemon consolidation inventories merged at `79af763`).
+- **Sandboxed Wasmtime runtime:** `plasmd` (`compute`, `circle`, `serve`) + `WasmtimeWorker` (Wasmtime 36 LTS `36.0.25` with shared engine/module cache, default-deny admission, and `StoreLimits`) implements `phase-protocol::Worker` for `JobSpec::Wasm` workloads, paired with `phase-discover`, `phase-verify`, and `phase-fetch` powering the live **Phase Boot** US/EU signed HTTPS mirrors (`https://boot.phasebased.net` & `https://eu.boot.phasebased.net` with offline Ed25519 root → delegated key chain and 2-of-2 signed `/v1/time`).
 - **Verifiable spare-cycle compute for everyone:** Emits signed Ed25519 `verify_strict` execution receipts (`SignedReceipt` + `CommitmentAccumulator`), empowering researchers, students, and independent builders with consumer-grade computers to run deterministic simulations and compute jobs across trusted circles (public/anonymous WASM execution remains fail-closed).
 
 ---
@@ -64,7 +64,8 @@ Sandboxed, verifiable WebAssembly execution built as an equal-citizen Phase node
 
 | Platform | Installer & Signing | LUCID (AI Inference — Shipping) | LUMEN (Images — Preview) | PLASM (Wasm Compute — Apache-2.0) |
 |---|---|---|---|---|
-| **macOS (Apple Silicon `aarch64`)** | Apple Developer ID notarized & stapled `.dmg` + CLI (`install-lucid.sh`) | Metal (`llama.cpp b12977`) & native `MLX` | Apple Silicon local & leased GPU diffusion | `plasmd` (Wasmtime 36 LTS) |
+| **macOS (Apple Silicon `aarch64`)** | Apple Developer ID notarized & stapled `.dmg` + CLI (`install-lucid.sh`) | Metal (`llama.cpp b13526` / legacy `b12977`) & native `MLX` | Apple Silicon local & leased GPU diffusion | `plasmd` (Wasmtime 36 LTS) |
+| **macOS (Intel `x86_64`)** | Apple Developer ID notarized & stapled `_x64.dmg` + CLI (`install-lucid.sh`) | Consumer-First (Chat, Trusted Circle, Public Pool) | Remote Circle diffusion | `plasmd` (Wasmtime 36 LTS) |
 | **Windows (`x86_64`)** | Per-user Azure Artifact Signed `.exe` (zero UAC) + PowerShell CLI (`install-lucid.ps1`) | NVIDIA CUDA & AMD Radeon / Intel Arc Vulkan | CUDA & Vulkan local / leased GPU diffusion | `plasmd` (Wasmtime 36 LTS) |
 | **Linux (`x86_64` & `aarch64`)** | Desktop `.deb` + baseline `x86-64` tarball (`install-lucid.sh`) + Cloud Relay script | NVIDIA CUDA, AMD ROCm, Vulkan, CPU (zero AVX2/BMI2 baseline) | CUDA / Vulkan / ROCm local & leased GPU diffusion | `plasmd` (Wasmtime 36 LTS) |
 
@@ -98,8 +99,8 @@ See **[SECURITY.md](SECURITY.md)** for the full threat model, multi-round cross-
 - **Prompt visibility:** Serving peers process plaintext prompts. For sensitive prompts that must never leave your machine, keep serving local (`X-Lucid-Local-Only: true` or local-only mode).
 - **GPU pooling trust model:** Tier-1 Trusted-Circle GPU pooling carries **SSH-equivalent trust** among explicitly invited peers. Tier-2 `UntrustedSpotChecked` sharding remains **fail-closed**.
 - **Open Public Pool, Phase B4 Ephemeral Desktop Transport & Dual-Region Web Gateways (`v0.3.0`, default-OFF):** Both `public_consume_enabled` and `public_donate_enabled` default strictly to `false`, enforce `Local > Trusted Circle > Public Pool` GPU preemption, reject tools/images/sharding/WASM on public text routes, guard private Desktop chats with `X-Lucid-No-Public-Fallback: true`, and lock WAV/PDF attachment threads strictly private. In `v0.3.0`, **Phase B4** isolates persistent Desktop Public Pool consumption onto a dedicated outbound-only in-memory `libp2p` swarm (`NodeIdentity::generate()`, 30-min idle + rate-limited manual rotation, zero persistent `PeerId` leakage).
-- **Managed runtime isolation:** Optional portable Node.js `v24.23.0` LTS, `llama.cpp b12977`, LUMEN `sd-cli`, and curated Starter Text/Vision/Image downloads are pinned by compile-time SHA-256 over strict HTTPS origin allowlists with held advisory `.tmp` locks through atomic rename, and remain disabled in Tor/TailsOS mode. See [docs/managed-runtimes.md](docs/managed-runtimes.md).
-- **Active post-`v0.3.0` roadmap tracks:** Hostile-testnet soak & abuse qualification, independent correctness-evidence validator seam, native Windows & Linux LUMEN ACL qualification, Phase Boot Step 2 Linux VM image rebuild, and Linux ARM64 VM qualification.
+- **Managed runtime isolation:** Optional portable Node.js `v24.23.0` LTS, `llama.cpp b13526` (plus recognized legacy `b12977`), LUMEN `sd-cli`, and curated Starter Text/Vision/Image downloads are pinned by compile-time SHA-256 over strict HTTPS origin allowlists with held advisory `.tmp` locks through atomic rename, and remain disabled in Tor/TailsOS mode. See [docs/managed-runtimes.md](docs/managed-runtimes.md).
+- **Active post-`v0.3.9` roadmap tracks:** Cross-gateway load heartbeats, hostile-testnet soak & abuse qualification, independent correctness-evidence validator seam, native Windows & Linux LUMEN ACL qualification, Phase Boot Secure Boot UKI signing & ARM64 bare-metal qualification, and Linux ARM64 VM qualification.
 
 ---
 
@@ -120,14 +121,14 @@ phase/
 │   ├── plasm/                     # Reference Wasm node (plasmd) + Phase Boot   Apache-2.0
 │   ├── lumend/                    # LUMEN diffusion worker & standalone CLI     Qualification
 │   └── lucidd/                    # Managed engine: LUCID + LUMEN + local WASM  AGPL-3.0-or-later
-├── boot/                          # Phase Boot portable privacy-focused OS renewal track
+├── boot/                          # Phase Boot portable RAM-only OS (live US/EU mirrors, USB creator, sign-release.py)
 ├── site/                          # GitHub Pages site, releases & searchable docs (rendered + raw .md)
 ├── scripts/
 │   ├── build_site.py              # Builds & verifies _site/, raw .md mirrors, llms.txt & llms-full.txt
 │   ├── check-managed-runtimes.py  # Audits & updates compile-time SHA-256 Node.js LTS pins
 │   ├── install-lucid.sh           # Verified macOS & Linux installer
 │   ├── install-lucid.ps1          # Verified Windows x86_64 installer
-│   ├── setup-cloud-relay.sh       # One-command unprivileged Linux Cloud Relay (+ opt-in web gateway) setup
+│   ├── setup-cloud-relay.sh       # One-command unprivileged Linux Cloud Relay (+ opt-in web gateway & boot mirror) setup
 │   ├── bench-gateway.py           # Zero-dependency Web Chat Gateway benchmark (p50/p95/p99, Auto model mix)
 │   ├── sign-macos-release.sh      # Local Mac Keychain Developer ID + notarization + staple
 │   ├── sign-windows-binary.ps1    # Shared CI + local Azure Artifact Signing script
