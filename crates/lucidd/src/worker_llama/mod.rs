@@ -2928,12 +2928,13 @@ fn llama_server_command(
     Ok(cmd)
 }
 
-/// The minimal environment a Windows `llama-server.exe` needs after
+/// The minimal environment a Windows child (`llama-server.exe`,
+/// `ggml-rpc-server.exe`) needs after
 /// `env_clear()`: `SystemRoot`/`WINDIR` (Winsock and system DLL lookup), the
 /// temp directories, and a `PATH` limited to the system directories.
 /// `SystemRoot` falls back to `C:\Windows` when unset or relative.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn windows_child_env(
+pub(crate) fn windows_child_env(
     system_root: Option<std::ffi::OsString>,
     temp: Option<std::ffi::OsString>,
     tmp: Option<std::ffi::OsString>,

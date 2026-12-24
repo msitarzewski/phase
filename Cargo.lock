@@ -3004,6 +3004,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "wat",
+ "windows-sys 0.61.2",
  "zip",
 ]
 
