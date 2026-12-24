@@ -54,8 +54,8 @@ use crate::router::queue::{
     QUEUE_WAIT_TIMEOUT_REASON,
 };
 use crate::router::{
-    find_local_model_by_alias, ReceiptVerification, RedundantCheckResult, RouteDecision, RouteVia,
-    Router as LucidRouter, RouterError, SpotCheckResult,
+    find_local_model_by_alias, is_busy_dispatch_error, ReceiptVerification, RedundantCheckResult,
+    RouteDecision, RouteVia, Router as LucidRouter, RouterError, SpotCheckResult,
 };
 
 /// Explicit caller-signed generation bound for Ollama/OpenAI requests that omit
@@ -1764,16 +1764,6 @@ pub(crate) const QUEUE_WAIT_TIMEOUT_RESPONSE: &str =
 pub(crate) const BUSY_RETRY_AFTER_SECS: &str = "5";
 pub(crate) const REMOTE_INPUT_TOO_LARGE: &str =
     "input is too large to send to a network peer (peers accept at most 262144 bytes per request); run this model on this device for long contexts";
-
-/// Dispatch failures that mean "no capacity right now", not "broken":
-/// a full local queue, a worker at capacity, or every peer refusing busy.
-fn is_busy_dispatch_error(error: &RouterError) -> bool {
-    match error {
-        RouterError::Worker(WorkerError::Capacity) => true,
-        RouterError::Relay(reason) => reason.starts_with("peer refused: busy"),
-        _ => false,
-    }
-}
 
 /// `503 Service Unavailable` + `Retry-After` for a busy refusal.
 fn busy_response(message: &str) -> Response {
