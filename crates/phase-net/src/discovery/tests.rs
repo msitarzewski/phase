@@ -715,6 +715,211 @@ async fn repeated_pinned_manual_dials_are_idempotent() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_connect_handler_fires_for_established_connection() {
+    let _loopback_test = acquire_loopback_test_gate().await;
+    let node_a = Discovery::new(DiscoveryConfig::default()).expect("node A");
+    let node_b = Discovery::new(DiscoveryConfig::default()).expect("node B");
+    let a_peer = *node_a.local_peer_id();
+
+    let connected = Arc::new(std::sync::Mutex::new(Vec::<PeerId>::new()));
+    let connected_for_handler = connected.clone();
+    node_b
+        .set_peer_connect_handler(Some(Arc::new(move |peer| {
+            connected_for_handler.lock().unwrap().push(peer);
+        })))
+        .expect("install handler");
+
+    node_b
+        .listen("/ip4/127.0.0.1/tcp/0")
+        .await
+        .expect("node B listen");
+    let mut address = loopback_dial_addr(&node_b).await;
+    address.push(Protocol::P2p(*node_b.local_peer_id()));
+    node_a
+        .dial_peer(&address.to_string())
+        .await
+        .expect("node A dial node B");
+
+    for _ in 0..250 {
+        if connected.lock().unwrap().contains(&a_peer) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("peer connect handler never reported {a_peer}");
+}
+
+#[tokio::test]
+async fn peer_connect_handler_fires_after_identify_registers_peer() {
+    let discovery = Discovery::new(DiscoveryConfig::default()).expect("discovery");
+    let key = Keypair::generate_ed25519().public();
+    let peer = key.to_peer_id();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<PeerId>::new()));
+    let seen_for_handler = seen.clone();
+    discovery
+        .set_peer_connect_handler(Some(Arc::new(move |peer| {
+            seen_for_handler.lock().unwrap().push(peer);
+        })))
+        .expect("install handler");
+    let listen_address: Multiaddr = "/ip4/8.8.8.8/tcp/443".parse().unwrap();
+    let expected_address = listen_address.clone().with_p2p(peer).unwrap();
+
+    let kademlia_addresses = inspect_kademlia(&discovery, move |driver| {
+        driver.handle_identify_event(identify::Event::Received {
+            peer_id: peer,
+            connection_id: ConnectionId::new_unchecked(1),
+            info: identify::Info {
+                public_key: key,
+                protocol_version: String::new(),
+                agent_version: String::new(),
+                listen_addrs: vec![listen_address],
+                protocols: Vec::new(),
+                observed_addr: "/ip4/127.0.0.1/tcp/1234".parse().unwrap(),
+                signed_peer_record: None,
+            },
+        });
+        kademlia_peer_addresses(driver, peer)
+    })
+    .await;
+
+    // This test checks the two results of one Identify: the address is in
+    // Kademlia and the handler fired. It does not observe their order.
+    assert!(
+        kademlia_addresses.contains(&expected_address),
+        "Identify must register the peer's address with Kademlia: {kademlia_addresses:?}"
+    );
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![peer],
+        "handler must fire for the Identify that registers the peer with Kademlia"
+    );
+}
+
+fn identify_received_event(
+    peer_id: PeerId,
+    connection_id: ConnectionId,
+    key: &libp2p::identity::PublicKey,
+) -> identify::Event {
+    identify::Event::Received {
+        peer_id,
+        connection_id,
+        info: identify::Info {
+            public_key: key.clone(),
+            protocol_version: String::new(),
+            agent_version: String::new(),
+            listen_addrs: vec!["/ip4/8.8.8.8/tcp/443".parse().unwrap()],
+            protocols: Vec::new(),
+            observed_addr: "/ip4/127.0.0.1/tcp/1234".parse().unwrap(),
+            signed_peer_record: None,
+        },
+    }
+}
+
+fn close_driver_connection(driver: &mut Driver, peer_id: PeerId, connection_id: ConnectionId) {
+    futures::executor::block_on(driver.handle_swarm_event(SwarmEvent::ConnectionClosed {
+        peer_id,
+        connection_id,
+        endpoint: libp2p::core::ConnectedPoint::Listener {
+            local_addr: "/ip4/127.0.0.1/tcp/4001".parse().unwrap(),
+            send_back_addr: "/ip4/127.0.0.1/tcp/4002".parse().unwrap(),
+        },
+        num_established: 0,
+        cause: None,
+    }));
+}
+
+#[tokio::test]
+async fn peer_connect_handler_fires_only_once_per_connection() {
+    let discovery = Discovery::new(DiscoveryConfig::default()).expect("discovery");
+    let key = Keypair::generate_ed25519().public();
+    let peer = key.to_peer_id();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<PeerId>::new()));
+    let seen_for_handler = seen.clone();
+    discovery
+        .set_peer_connect_handler(Some(Arc::new(move |peer| {
+            seen_for_handler.lock().unwrap().push(peer);
+        })))
+        .expect("install handler");
+    let connection_id = ConnectionId::new_unchecked(1);
+
+    inspect_kademlia(&discovery, move |driver| {
+        driver.handle_identify_event(identify_received_event(peer, connection_id, &key));
+        // libp2p-identify re-sends Identify on an interval and on pushes.
+        // A second Identify on the same connection must not re-fire.
+        driver.handle_identify_event(identify_received_event(peer, connection_id, &key));
+    })
+    .await;
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![peer],
+        "repeated Identify on the same connection must notify only once"
+    );
+}
+
+#[tokio::test]
+async fn peer_connect_handler_fires_once_for_each_new_connection() {
+    let discovery = Discovery::new(DiscoveryConfig::default()).expect("discovery");
+    let key = Keypair::generate_ed25519().public();
+    let peer = key.to_peer_id();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<PeerId>::new()));
+    let seen_for_handler = seen.clone();
+    discovery
+        .set_peer_connect_handler(Some(Arc::new(move |peer| {
+            seen_for_handler.lock().unwrap().push(peer);
+        })))
+        .expect("install handler");
+    let first = ConnectionId::new_unchecked(1);
+    let second = ConnectionId::new_unchecked(2);
+    let third = ConnectionId::new_unchecked(3);
+
+    inspect_kademlia(&discovery, move |driver| {
+        driver.connection_paths.insert(
+            first,
+            ReachabilityConnection {
+                peer_id: peer,
+                path: ReachabilityPath::Direct,
+            },
+        );
+        driver.handle_identify_event(identify_received_event(peer, first, &key));
+
+        // A second connection to the same peer identifies: it is a new
+        // connection (a restarted peer can reconnect while its dead
+        // connection still looks open), so it notifies.
+        driver.connection_paths.insert(
+            second,
+            ReachabilityConnection {
+                peer_id: peer,
+                path: ReachabilityPath::Direct,
+            },
+        );
+        driver.handle_identify_event(identify_received_event(peer, second, &key));
+
+        // Closing the other connection does not make this one new again.
+        close_driver_connection(driver, peer, first);
+        driver.handle_identify_event(identify_received_event(peer, second, &key));
+
+        // After the last connection closes, a reconnect notifies again.
+        close_driver_connection(driver, peer, second);
+        driver.connection_paths.insert(
+            third,
+            ReachabilityConnection {
+                peer_id: peer,
+                path: ReachabilityPath::Direct,
+            },
+        );
+        driver.handle_identify_event(identify_received_event(peer, third, &key));
+    })
+    .await;
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![peer, peer, peer],
+        "each of the three connections notifies once; a repeated Identify on an open connection does not"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rendezvous_loopback_registers_and_discovers_signed_peer_record() {
     let _loopback_test = acquire_loopback_test_gate().await;
     let server = Discovery::new_with_reachability(

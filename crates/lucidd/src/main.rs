@@ -800,6 +800,14 @@ fn relay_reservation_target(raw: &str) -> Result<(PeerId, String), String> {
     Ok((peer_id, format!("{candidate}/p2p-circuit")))
 }
 
+/// Whether this node installs the connection-triggered DHT re-announcement
+/// hook. Tor Join-Only, ConsumeOnly and Infrastructure nodes run no local
+/// model worker for the network, so they skip it. (A content server in one
+/// of these modes keeps its normal refresh timer.)
+fn installs_peer_republisher(tor_socks5_active: bool, mode: NodeMode) -> bool {
+    !tor_socks5_active && !matches!(mode, NodeMode::ConsumeOnly | NodeMode::Infrastructure)
+}
+
 fn validate_web_gateway_cli(cli: &Cli, tor_socks5_active: bool) -> Result<(), &'static str> {
     if cli.web_gateway_trusted_proxy.is_some() && cli.web_gateway_listen.is_none() {
         return Err("--web-gateway-trusted-proxy requires --web-gateway-listen");
@@ -2359,6 +2367,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .filter_map(|key| lucidd::registry::peer_id_from_ed25519_pubkey(&key).ok())
             .collect()
     }));
+
+    // A restarted hub keeps DHT records in memory only, so it learns helpers'
+    // model records at their next refresh tick (5 min; 30 s for the catalog).
+    // Re-announce as soon as an authorized peer connects instead; the
+    // republisher's worker spaces the passes. Tor Join-Only, ConsumeOnly and
+    // Infrastructure nodes never install the republisher at all.
+    if installs_peer_republisher(tor_socks5_active, effective_mode) {
+        let consumer_for_announce = Arc::downgrade(&consumer);
+        let policy_for_announce = policy.clone();
+        let republisher = Arc::new(lucidd::registry::PeerRepublisher::new(
+            registry.clone(),
+            Arc::new(move |peer: PeerId| {
+                consumer_for_announce.upgrade().is_some_and(|consumer| {
+                    consumer.is_authorized_peer(&policy_for_announce, &peer)
+                })
+            }),
+        ));
+        discovery.set_peer_connect_handler(Some(republisher.callback()))?;
+        // Bootstrap dials can complete before the handler is installed above.
+        // Cover peers that are already connected. This pass does something
+        // only when records are already active; a model that loads later
+        // publishes itself when it loads. The registry rate-limits the pass.
+        if let Ok(snapshot) = discovery.reachability_snapshot().await {
+            for connection in snapshot.connections {
+                republisher.on_peer_connected(connection.peer_id).await;
+            }
+        }
+    }
 
     // Llama execution is rooted in verified content, never directly in the
     // operator's mutable source directory. Consume-only nodes also get a
@@ -4380,6 +4416,21 @@ fn backfill_legacy_approved_sources(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_republisher_install_guard_skips_non_publishing_modes() {
+        for mode in [NodeMode::Auto, NodeMode::Worker] {
+            assert!(installs_peer_republisher(false, mode));
+            assert!(
+                !installs_peer_republisher(true, mode),
+                "Tor Join-Only nodes must not install the republisher"
+            );
+        }
+        for mode in [NodeMode::ConsumeOnly, NodeMode::Infrastructure] {
+            assert!(!installs_peer_republisher(false, mode));
+            assert!(!installs_peer_republisher(true, mode));
+        }
+    }
 
     #[tokio::test]
     async fn public_maintenance_does_not_wait_for_compound_mutation_gate() {

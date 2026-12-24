@@ -64,6 +64,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -148,6 +149,12 @@ pub const TTL_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// Set to `refresh_interval * 3` so a missed refresh doesn't immediately
 /// invalidate the record from a consumer's perspective.
 pub const ADVERTISEMENT_TTL: Duration = Duration::from_secs(15 * 60);
+
+/// Minimum spacing between connection-triggered re-announcements. A burst of
+/// peers reconnecting at once (for example after a hub restart) produces one
+/// refresh pass at once and at most one trailing pass when the interval
+/// ends, not one per peer.
+pub const PEER_CONNECT_REPUBLISH_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Opaque provider-discovery key. Catalog records themselves are isolated by
 /// publisher identity, so publishers cannot overwrite a shared model list.
@@ -1472,6 +1479,12 @@ pub struct ModelRegistry {
     /// 5 real minutes to exercise the refresh path.
     refresh_interval: Duration,
 
+    /// Spacing between connection-triggered re-announcements.
+    peer_connect_republish_interval: Duration,
+
+    /// When this node last ran a connection-triggered re-announcement.
+    last_peer_connect_republish: Arc<Mutex<Option<tokio::time::Instant>>>,
+
     /// Highest accepted sequence and exact payload fingerprint for each
     /// `(alias, publisher)` pair. The fingerprint makes same-sequence
     /// equivocation visible across independent DHT queries.
@@ -1565,6 +1578,261 @@ pub enum PublicTextPlacement {
 }
 
 type PublicTextPlacementProvider = Arc<dyn Fn(&str) -> PublicTextPlacement + Send + Sync>;
+
+/// Bridges phase-net identify events to the registry's immediate
+/// re-announcement. Only an authorized peer (enrolled or operator-approved)
+/// triggers a pass. The worker behind [`Self::callback`] spaces the passes;
+/// the direct [`Self::on_peer_connected`] path uses the registry's own
+/// limit in [`ModelRegistry::republish_advertisements`].
+///
+/// Holds a [`std::sync::Weak`] reference to the registry so a callback
+/// installed on [`phase_net::discovery::Discovery`] cannot form a strong
+/// reference cycle that prevents [`ModelRegistry::drop`] from running.
+pub struct PeerRepublisher {
+    registry: std::sync::Weak<ModelRegistry>,
+    is_authorized: Arc<dyn Fn(PeerId) -> bool + Send + Sync>,
+    interval: Duration,
+}
+
+impl PeerRepublisher {
+    pub fn new(
+        registry: Arc<ModelRegistry>,
+        is_authorized: Arc<dyn Fn(PeerId) -> bool + Send + Sync>,
+    ) -> Self {
+        Self {
+            interval: registry.peer_connect_republish_interval,
+            registry: Arc::downgrade(&registry),
+            is_authorized,
+        }
+    }
+
+    /// Handle one established connection. Unauthorized peers are ignored.
+    pub async fn on_peer_connected(&self, peer: PeerId) {
+        if !(self.is_authorized)(peer) {
+            return;
+        }
+        let Some(registry) = self.registry.upgrade() else {
+            return;
+        };
+        registry.republish_advertisements().await;
+    }
+
+    /// Synchronous callback suitable for
+    /// [`phase_net::discovery::Discovery::set_peer_connect_handler`]. An
+    /// unauthorized peer returns immediately and cannot occupy shared state.
+    /// Authorized connections set a coalescing pending latch and wake one
+    /// worker task, so the swarm driver never waits and at most one worker
+    /// runs per republisher. A notification that arrives during a pass or
+    /// inside the throttle window is never lost: the worker runs one trailing
+    /// pass when the window ends.
+    pub fn callback(self: &Arc<Self>) -> phase_net::discovery::PeerConnectHandler {
+        let weak_registry = self.registry.clone();
+        let interval = self.interval;
+        let is_authorized = Arc::clone(&self.is_authorized);
+        let pending = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let worker_pending = Arc::clone(&pending);
+        let worker_notify = Arc::clone(&notify);
+        tokio::spawn(async move {
+            peer_republish_worker(weak_registry, interval, worker_pending, worker_notify).await;
+        });
+        Arc::new(move |peer| {
+            // Runs on the swarm driver thread once per new connection, after
+            // its first Identify. `is_authorized_peer` reads local enrollment
+            // and policy state from memory (no network I/O). It takes the
+            // enrollment ledger lock for a moment, so a ledger write that is
+            // in progress (an enrollment or a revocation, which syncs to
+            // disk) can delay this one call.
+            if !is_authorized(peer) {
+                return;
+            }
+            pending.store(true, Ordering::Release);
+            notify.notify_one();
+        })
+    }
+}
+
+async fn peer_republish_worker(
+    registry: std::sync::Weak<ModelRegistry>,
+    interval: Duration,
+    pending: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+) {
+    let mut last_pass: Option<tokio::time::Instant> = None;
+    loop {
+        // Wait for an authorized connection notification. The latch coalesces
+        // any number of connections between passes and cannot be consumed by
+        // an unauthorized peer.
+        loop {
+            if pending.swap(false, Ordering::AcqRel) {
+                break;
+            }
+            notify.notified().await;
+            if pending.swap(false, Ordering::AcqRel) {
+                break;
+            }
+        }
+        // Run at most one pass per interval. Notifications that arrive while
+        // waiting for the window to end are covered by the pass that follows.
+        if let Some(last) = last_pass {
+            let deadline = last + interval;
+            if tokio::time::Instant::now() < deadline {
+                tokio::time::sleep_until(deadline).await;
+            }
+        }
+        let _ = pending.swap(false, Ordering::AcqRel);
+        let Some(registry) = registry.upgrade() else {
+            break;
+        };
+        registry.republish_advertisements_now().await;
+        last_pass = Some(tokio::time::Instant::now());
+    }
+}
+
+/// Sign and publish one fresh alias record. Shared by the periodic refresh
+/// task and the connection-triggered re-announcement, so both paths issue
+/// records identically. Returns `false` when the local sequence is exhausted
+/// and the caller should stop refreshing.
+async fn refresh_signed_alias(
+    transport: &dyn DhtTransport,
+    identity: &NodeIdentity,
+    sequences: &Mutex<HashMap<String, u64>>,
+    alias: &str,
+    cid: ModelCid,
+    format: &str,
+    size_bytes: u64,
+) -> bool {
+    let sequence = {
+        let mut sequences = sequences.lock().await;
+        match next_local_sequence(&mut sequences, alias.to_string()) {
+            Ok(sequence) => sequence,
+            Err(error) => {
+                warn!(
+                    alias = %alias,
+                    %error,
+                    "model registry: alias refresh sequence exhausted"
+                );
+                return false;
+            }
+        }
+    };
+    let record = match AliasRecord::new(alias, cid, format.to_string(), size_bytes, sequence) {
+        Ok(record) => record,
+        Err(error) => {
+            warn!(alias = %alias, %error, "model registry: build alias refresh failed");
+            return true;
+        }
+    };
+    let value = match SignedAliasRecord::sign(record, identity).and_then(|signed| signed.encode()) {
+        Ok(value) => value,
+        Err(error) => {
+            warn!(alias = %alias, %error, "model registry: sign alias refresh failed");
+            return true;
+        }
+    };
+    let key = match alias_dht_key(alias) {
+        Ok(key) => key,
+        Err(error) => {
+            warn!(alias = %alias, %error, "model registry: alias key failed");
+            return true;
+        }
+    };
+    if let Err(error) = transport.put_record(key, value).await {
+        debug!(alias = %alias, %error, "model registry: alias refresh put_record failed");
+    }
+    true
+}
+
+/// Re-sign and publish one loaded-model advertisement with a fresh
+/// `advertised_at` / `valid_until`, exactly as the periodic refresh task does.
+/// Shared by that task and the connection-triggered re-announcement.
+async fn refresh_signed_advertisement(
+    transport: &dyn DhtTransport,
+    identity: &NodeIdentity,
+    caps: &ModelCapabilities,
+) {
+    let cid = caps.model_cid;
+    let mut refreshed = caps.clone();
+    refreshed.advertised_at = unix_ms_now();
+    refreshed.valid_until = refreshed.advertised_at + ADVERTISEMENT_TTL.as_millis() as u64;
+
+    let signed = match SignedModelAdvertisement::sign(refreshed, identity) {
+        Ok(s) => s,
+        Err(e) => {
+            warn!(
+                "model registry: sign-on-refresh failed for {}: {e}",
+                cid.to_hex()
+            );
+            return;
+        }
+    };
+    let value = match signed.encode() {
+        Ok(v) => v,
+        Err(e) => {
+            warn!(
+                "model registry: encode-on-refresh failed for {}: {e}",
+                cid.to_hex()
+            );
+            return;
+        }
+    };
+    if let Err(e) = transport.put_record(cid.dht_key(), value).await {
+        // Network blips are expected; log and keep going.
+        debug!(
+            "model registry: refresh put_record failed for {}: {e}",
+            cid.to_hex()
+        );
+    }
+}
+
+/// Sign and publish one fresh content-provider record. Shared by the
+/// periodic refresh task and the connection-triggered re-announcement.
+async fn refresh_signed_provider(
+    transport: &dyn DhtTransport,
+    identity: &NodeIdentity,
+    sequences: &Mutex<HashMap<ModelCid, u64>>,
+    cid: ModelCid,
+    format: &str,
+    size_bytes: u64,
+    provider: PeerId,
+) -> bool {
+    let sequence = {
+        let mut sequences = sequences.lock().await;
+        match next_local_sequence(&mut sequences, cid) {
+            Ok(sequence) => sequence,
+            Err(error) => {
+                warn!(
+                    cid = %cid.to_hex(),
+                    %error,
+                    "model registry: provider refresh sequence exhausted"
+                );
+                return false;
+            }
+        }
+    };
+    let record =
+        match ContentProviderRecord::new(cid, size_bytes, format.to_string(), provider, sequence) {
+            Ok(record) => record,
+            Err(error) => {
+                warn!(cid = %cid.to_hex(), %error, "model registry: build provider refresh failed");
+                return true;
+            }
+        };
+    let value = match SignedContentProviderRecord::sign(record, identity)
+        .and_then(|signed| signed.encode())
+    {
+        Ok(value) => value,
+        Err(error) => {
+            warn!(cid = %cid.to_hex(), %error, "model registry: sign provider refresh failed");
+            return true;
+        }
+    };
+    let key = content_provider_dht_key(&cid);
+    if let Err(error) = transport.put_record(key, value).await {
+        debug!(cid = %cid.to_hex(), %error, "model registry: provider refresh put_record failed");
+    }
+    true
+}
 
 /// All the memory this computer has for one model, when the hardware probe
 /// knows it for certain. `0` means "not known" and turns the check off.
@@ -2443,6 +2711,8 @@ impl ModelRegistry {
             local_alias_sequences: Arc::new(Mutex::new(HashMap::new())),
             local_provider_sequences: Arc::new(Mutex::new(HashMap::new())),
             refresh_interval: TTL_REFRESH_INTERVAL,
+            peer_connect_republish_interval: PEER_CONNECT_REPUBLISH_INTERVAL,
+            last_peer_connect_republish: Arc::new(Mutex::new(None)),
             accepted_alias_records: Arc::new(RwLock::new(HashMap::new())),
             alias_replay_state_path: None,
             gguf_hash_cache: None,
@@ -2533,6 +2803,8 @@ impl ModelRegistry {
             local_alias_sequences: Arc::new(Mutex::new(HashMap::new())),
             local_provider_sequences: Arc::new(Mutex::new(HashMap::new())),
             refresh_interval,
+            peer_connect_republish_interval: PEER_CONNECT_REPUBLISH_INTERVAL,
+            last_peer_connect_republish: Arc::new(Mutex::new(None)),
             accepted_alias_records: Arc::new(RwLock::new(HashMap::new())),
             alias_replay_state_path: None,
             gguf_hash_cache: None,
@@ -2585,6 +2857,14 @@ impl ModelRegistry {
     pub fn dht_publish_enabled(&self) -> bool {
         self.dht_publish_enabled
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// True only when publication is enabled and not permanently locked off.
+    fn dht_publish_permitted(&self) -> bool {
+        !self
+            .dht_publish_locked_off
+            .load(std::sync::atomic::Ordering::Acquire)
+            && self.dht_publish_enabled()
     }
 
     /// Restrict DHT publication strictly to the given model aliases (or pass
@@ -2787,6 +3067,196 @@ impl ModelRegistry {
         Ok(())
     }
 
+    /// Test-only override for the connection-triggered re-announcement rate
+    /// limit, mirroring [`Self::with_refresh_interval`].
+    #[cfg(test)]
+    pub fn with_peer_connect_republish_interval(mut self, interval: Duration) -> Self {
+        self.peer_connect_republish_interval = interval;
+        self
+    }
+
+    /// Re-publish every record this node already refreshes on its timer — its
+    /// signed alias records, content-provider records, loaded-model
+    /// advertisements, and signed catalog entry — so a hub that just learned
+    /// of this node does not have to wait for the next `TTL_REFRESH_INTERVAL`
+    /// tick.
+    ///
+    /// Callers of this function get at most one pass per
+    /// [`PEER_CONNECT_REPUBLISH_INTERVAL`], regardless of how many peers
+    /// connect; callers that arrive inside the window return immediately.
+    /// (The [`PeerRepublisher::callback`] worker keeps its own spacing and
+    /// calls the pass directly.)
+    pub async fn republish_advertisements(&self) {
+        if !self.dht_publish_permitted() || !self.has_active_publications().await {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        {
+            let mut last = self.last_peer_connect_republish.lock().await;
+            if last.is_some_and(|at| now.duration_since(at) < self.peer_connect_republish_interval)
+            {
+                return;
+            }
+            *last = Some(now);
+        }
+        self.republish_advertisements_now().await;
+    }
+
+    /// True when any periodic publication task is active: an alias,
+    /// content-provider, or loaded-model advertisement refresh task, or the
+    /// catalog refresh task.
+    async fn has_active_publications(&self) -> bool {
+        if !self.alias_refresh_tasks.lock().await.is_empty() {
+            return true;
+        }
+        if !self.provider_refresh_tasks.lock().await.is_empty() {
+            return true;
+        }
+        if !self.refresh_tasks.lock().await.is_empty() {
+            return true;
+        }
+        self.catalog_refresh_task.lock().await.is_some()
+    }
+
+    async fn republish_advertisements_now(&self) {
+        if !self.dht_publish_permitted() {
+            return;
+        }
+        // Aliases currently refreshed on the timer.
+        let aliases = self
+            .alias_refresh_tasks
+            .lock()
+            .await
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        for alias in aliases {
+            // Re-check the publication gates right before this record is
+            // signed, and never hold a registry map guard across the put.
+            if !self.is_model_dht_publishable(&alias) {
+                continue;
+            }
+            let still_active = self.alias_refresh_tasks.lock().await.contains_key(&alias);
+            if !still_active {
+                continue;
+            }
+            let model = self.installed.read().await.get(&alias).cloned();
+            let Some(model) = model else {
+                continue;
+            };
+            refresh_signed_alias(
+                self.transport.as_ref(),
+                &self.identity,
+                &self.local_alias_sequences,
+                &alias,
+                model.model_cid,
+                &model.format,
+                model.size_bytes,
+            )
+            .await;
+        }
+
+        // Content-provider records that the operator explicitly opted into.
+        // These serve content and are gated separately from compute ads.
+        let provider_cids = self
+            .provider_refresh_tasks
+            .lock()
+            .await
+            .keys()
+            .copied()
+            .collect::<Vec<_>>();
+        let provider = match peer_id_from_ed25519_pubkey(&self.identity.verifying_key().to_bytes())
+        {
+            Ok(provider) => provider,
+            Err(error) => {
+                warn!(%error, "model registry: re-announcement provider id failed");
+                return;
+            }
+        };
+        for cid in provider_cids {
+            if !self.dht_publish_permitted() {
+                break;
+            }
+            let still_active = self.provider_refresh_tasks.lock().await.contains_key(&cid);
+            if !still_active {
+                continue;
+            }
+            let model = self
+                .installed
+                .read()
+                .await
+                .values()
+                .find(|model| model.model_cid == cid)
+                .cloned();
+            let Some(model) = model else {
+                continue;
+            };
+            refresh_signed_provider(
+                self.transport.as_ref(),
+                &self.identity,
+                &self.local_provider_sequences,
+                cid,
+                &model.format,
+                model.size_bytes,
+                provider,
+            )
+            .await;
+        }
+
+        // Loaded-model advertisements that are still on the refresh timer.
+        // Paused models have no entry in `refresh_tasks` and stay paused.
+        let advertised_cids = self
+            .refresh_tasks
+            .lock()
+            .await
+            .keys()
+            .copied()
+            .collect::<Vec<_>>();
+        for cid in advertised_cids {
+            if !self.dht_publish_permitted() {
+                break;
+            }
+            let caps = self.loaded.read().await.get(&cid).cloned();
+            let Some(caps) = caps else {
+                continue;
+            };
+            if !self.is_model_dht_publishable(&caps.model_id) {
+                continue;
+            }
+            let still_active = self.refresh_tasks.lock().await.contains_key(&cid);
+            if !still_active {
+                continue;
+            }
+            refresh_signed_advertisement(self.transport.as_ref(), &self.identity, &caps).await;
+        }
+
+        // Signed catalog entry: mirror the periodic catalog refresh task,
+        // which publishes the signed catalog (with an empty model list when
+        // every loaded advertisement is paused or withdrawn) on each
+        // CATALOG_REFRESH_INTERVAL tick. Publish only while that task is
+        // running, so the connect-triggered pass does exactly what the timer
+        // does and no more.
+        let catalog_timer_running = self.catalog_refresh_task.lock().await.is_some();
+        if !self.dht_publish_permitted() || !catalog_timer_running {
+            return;
+        }
+        if let Err(error) = publish_model_catalog(
+            &self.transport,
+            &self.identity,
+            &self.loaded,
+            &self.installed,
+            &self.refresh_tasks,
+            &self.catalog_publication,
+            &self.catalog_provider_announced,
+        )
+        .await
+        {
+            if !error.is::<ProviderDiscoveryUnsupported>() {
+                warn!(%error, "model registry: catalog re-announcement failed");
+            }
+        }
+    }
+
     /// Mark `caps.model_cid` as loaded and start advertising. Returns
     /// when the first publish has completed (so a caller that turns
     /// around and immediately queries the DHT won't race the first put).
@@ -2852,45 +3322,13 @@ impl ModelRegistry {
         let transport = Arc::clone(&self.transport);
         let identity = self.identity.clone();
         let interval = self.refresh_interval;
-        let cid_for_task = cid;
         let task = tokio::spawn(async move {
             loop {
                 tokio::time::sleep(interval).await;
                 // Re-sign with a fresh `advertised_at` so consumers see
                 // refresh-rate freshness even if the wire payload is
                 // otherwise unchanged.
-                let mut refreshed = caps.clone();
-                refreshed.advertised_at = unix_ms_now();
-                refreshed.valid_until =
-                    refreshed.advertised_at + ADVERTISEMENT_TTL.as_millis() as u64;
-
-                let signed = match SignedModelAdvertisement::sign(refreshed, &identity) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        warn!(
-                            "model registry: sign-on-refresh failed for {}: {e}",
-                            cid_for_task.to_hex()
-                        );
-                        continue;
-                    }
-                };
-                let value = match signed.encode() {
-                    Ok(v) => v,
-                    Err(e) => {
-                        warn!(
-                            "model registry: encode-on-refresh failed for {}: {e}",
-                            cid_for_task.to_hex()
-                        );
-                        continue;
-                    }
-                };
-                if let Err(e) = transport.put_record(cid_for_task.dht_key(), value).await {
-                    // Network blips are expected; log and keep going.
-                    debug!(
-                        "model registry: refresh put_record failed for {}: {e}",
-                        cid_for_task.to_hex()
-                    );
-                }
+                refresh_signed_advertisement(transport.as_ref(), &identity, &caps).await;
             }
         });
 
@@ -3458,7 +3896,6 @@ impl ModelRegistry {
 
     async fn start_installed_alias_refresh(&self, installed: &InstalledModel) -> Result<()> {
         let alias = installed.model_id.clone();
-        let key = alias_dht_key(&alias)?;
         let cid = installed.model_cid;
         let format = installed.format.clone();
         let size_bytes = installed.size_bytes;
@@ -3470,56 +3907,18 @@ impl ModelRegistry {
         let task = tokio::spawn(async move {
             loop {
                 tokio::time::sleep(interval).await;
-                let sequence = {
-                    let mut sequences = sequences.lock().await;
-                    match next_local_sequence(&mut sequences, alias_for_task.clone()) {
-                        Ok(sequence) => sequence,
-                        Err(error) => {
-                            warn!(
-                                alias = %alias_for_task,
-                                %error,
-                                "model registry: alias refresh sequence exhausted"
-                            );
-                            break;
-                        }
-                    }
-                };
-                let record = match AliasRecord::new(
+                if !refresh_signed_alias(
+                    transport.as_ref(),
+                    &identity,
+                    &sequences,
                     &alias_for_task,
                     cid,
-                    format.clone(),
+                    &format,
                     size_bytes,
-                    sequence,
-                ) {
-                    Ok(record) => record,
-                    Err(error) => {
-                        warn!(
-                            alias = %alias_for_task,
-                            %error,
-                            "model registry: build alias refresh failed"
-                        );
-                        continue;
-                    }
-                };
-                let value = match SignedAliasRecord::sign(record, &identity)
-                    .and_then(|signed| signed.encode())
+                )
+                .await
                 {
-                    Ok(value) => value,
-                    Err(error) => {
-                        warn!(
-                            alias = %alias_for_task,
-                            %error,
-                            "model registry: sign alias refresh failed"
-                        );
-                        continue;
-                    }
-                };
-                if let Err(error) = transport.put_record(key.clone(), value).await {
-                    debug!(
-                        alias = %alias_for_task,
-                        %error,
-                        "model registry: alias refresh put_record failed"
-                    );
+                    break;
                 }
             }
         });
@@ -3634,7 +4033,7 @@ impl ModelRegistry {
         let key = content_provider_dht_key(&record.model_cid);
         let signed = SignedContentProviderRecord::sign(record, &self.identity)?;
         self.transport
-            .put_record(key.clone(), signed.encode()?)
+            .put_record(key, signed.encode()?)
             .await
             .context("publish signed content-provider record")?;
 
@@ -3648,56 +4047,18 @@ impl ModelRegistry {
         let task = tokio::spawn(async move {
             loop {
                 tokio::time::sleep(interval).await;
-                let sequence = {
-                    let mut sequences = sequences.lock().await;
-                    match next_local_sequence(&mut sequences, cid) {
-                        Ok(sequence) => sequence,
-                        Err(error) => {
-                            warn!(
-                                cid = %cid.to_hex(),
-                                %error,
-                                "model registry: provider refresh sequence exhausted"
-                            );
-                            break;
-                        }
-                    }
-                };
-                let record = match ContentProviderRecord::new(
+                if !refresh_signed_provider(
+                    transport.as_ref(),
+                    &identity,
+                    &sequences,
                     cid,
+                    &format,
                     size_bytes,
-                    format.clone(),
                     provider,
-                    sequence,
-                ) {
-                    Ok(record) => record,
-                    Err(error) => {
-                        warn!(
-                            cid = %cid.to_hex(),
-                            %error,
-                            "model registry: build provider refresh failed"
-                        );
-                        continue;
-                    }
-                };
-                let value = match SignedContentProviderRecord::sign(record, &identity)
-                    .and_then(|signed| signed.encode())
+                )
+                .await
                 {
-                    Ok(value) => value,
-                    Err(error) => {
-                        warn!(
-                            cid = %cid.to_hex(),
-                            %error,
-                            "model registry: sign provider refresh failed"
-                        );
-                        continue;
-                    }
-                };
-                if let Err(error) = transport.put_record(key.clone(), value).await {
-                    debug!(
-                        cid = %cid.to_hex(),
-                        %error,
-                        "model registry: provider refresh put_record failed"
-                    );
+                    break;
                 }
             }
         });

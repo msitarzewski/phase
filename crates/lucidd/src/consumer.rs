@@ -729,6 +729,12 @@ impl ConsumerControl {
         Ok(summary)
     }
 
+    /// Whether `peer` is an enrolled or operator-approved member of the local
+    /// circle. Used to gate connection-triggered re-announcements.
+    pub fn is_authorized_peer(&self, policy: &PolicyEngine, peer: &PeerId) -> bool {
+        self.authorized_circle_peers(policy).contains(peer)
+    }
+
     fn set_status(&self, state: &str, message: &str) {
         if let Ok(mut status) = self.enrollment.write() {
             *status = EnrollmentStatus::new(state, message);
