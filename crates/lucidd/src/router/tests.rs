@@ -4109,6 +4109,30 @@ fn failover_relay_open_wording_in_a_refusal_is_not_busy() {
         !is_busy_dispatch_error(&err),
         "relay-open wording in a refusal must not become busy: {err}"
     );
+
+    // A non-word-boundary prefix like `busywork` must not masquerade as busy
+    // or override a first-attempt local refusal.
+    let busywork = RouterError::Relay("peer refused: busywork".into());
+    assert!(
+        !is_busy_dispatch_error(&busywork),
+        "busywork must not match busy: {busywork}"
+    );
+    let err = select_failover_error(vec![
+        RouterError::Refused {
+            reason: "local policy".into(),
+        },
+        busywork,
+    ]);
+    assert!(
+        matches!(&err, RouterError::Refused { reason } if reason == "local policy"),
+        "busywork must not beat an initial local refusal: {err}"
+    );
+    assert!(is_busy_dispatch_error(&RouterError::Relay(
+        "peer refused: busy".into()
+    )));
+    assert!(is_busy_dispatch_error(&RouterError::Relay(
+        "peer refused: busy: all model slots are full".into()
+    )));
 }
 
 /// Any explicit refusal from a peer that answered outranks an earlier (or

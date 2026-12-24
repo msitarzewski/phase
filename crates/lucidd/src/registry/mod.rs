@@ -64,7 +64,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -1618,36 +1617,25 @@ impl PeerRepublisher {
     }
 
     /// Synchronous callback suitable for
-    /// [`phase_net::discovery::Discovery::set_peer_connect_handler`]. An
-    /// unauthorized peer returns immediately and cannot occupy shared state.
-    /// Authorized connections set a coalescing pending latch and wake one
-    /// worker task, so the swarm driver never waits and at most one worker
-    /// runs per republisher. A notification that arrives during a pass or
-    /// inside the throttle window is never lost: the worker runs one trailing
-    /// pass when the window ends.
+    /// [`phase_net::discovery::Discovery::set_peer_connect_handler`].
+    /// Lock-free on the swarm driver thread: forwards the peer ID over a
+    /// bounded channel to one background worker task, where authorization
+    /// (which may read the enrollment ledger), coalescing, and spacing run
+    /// off the driver thread. Dropping the callback closes the channel and
+    /// terminates the worker cleanly.
     pub fn callback(self: &Arc<Self>) -> phase_net::discovery::PeerConnectHandler {
         let weak_registry = self.registry.clone();
         let interval = self.interval;
         let is_authorized = Arc::clone(&self.is_authorized);
-        let pending = Arc::new(AtomicBool::new(false));
-        let notify = Arc::new(tokio::sync::Notify::new());
-        let worker_pending = Arc::clone(&pending);
-        let worker_notify = Arc::clone(&notify);
+        let (tx, rx) = tokio::sync::mpsc::channel::<PeerId>(64);
         tokio::spawn(async move {
-            peer_republish_worker(weak_registry, interval, worker_pending, worker_notify).await;
+            peer_republish_worker(weak_registry, interval, is_authorized, rx).await;
         });
         Arc::new(move |peer| {
             // Runs on the swarm driver thread once per new connection, after
-            // its first Identify. `is_authorized_peer` reads local enrollment
-            // and policy state from memory (no network I/O). It takes the
-            // enrollment ledger lock for a moment, so a ledger write that is
-            // in progress (an enrollment or a revocation, which syncs to
-            // disk) can delay this one call.
-            if !is_authorized(peer) {
-                return;
-            }
-            pending.store(true, Ordering::Release);
-            notify.notify_one();
+            // its first Identify. Never locks the enrollment ledger here: the
+            // worker drains the bounded queue off the driver thread.
+            let _ = tx.try_send(peer);
         })
     }
 }
@@ -1655,37 +1643,51 @@ impl PeerRepublisher {
 async fn peer_republish_worker(
     registry: std::sync::Weak<ModelRegistry>,
     interval: Duration,
-    pending: Arc<AtomicBool>,
-    notify: Arc<tokio::sync::Notify>,
+    is_authorized: Arc<dyn Fn(PeerId) -> bool + Send + Sync>,
+    mut rx: tokio::sync::mpsc::Receiver<PeerId>,
 ) {
     let mut last_pass: Option<tokio::time::Instant> = None;
     loop {
-        // Wait for an authorized connection notification. The latch coalesces
-        // any number of connections between passes and cannot be consumed by
-        // an unauthorized peer.
-        loop {
-            if pending.swap(false, Ordering::AcqRel) {
-                break;
+        // Wait for at least one authorized peer notification. Dropping the
+        // callback closes `rx` and exits this worker cleanly.
+        let mut saw_authorized = false;
+        while !saw_authorized {
+            let Some(peer) = rx.recv().await else {
+                return;
+            };
+            if is_authorized(peer) {
+                saw_authorized = true;
             }
-            notify.notified().await;
-            if pending.swap(false, Ordering::AcqRel) {
-                break;
+            while let Ok(extra) = rx.try_recv() {
+                if !saw_authorized && is_authorized(extra) {
+                    saw_authorized = true;
+                }
             }
         }
-        // Run at most one pass per interval. Notifications that arrive while
-        // waiting for the window to end are covered by the pass that follows.
+        // Run at most one pass per interval, keeping the channel drained
+        // during the cooldown so strangers cannot fill it and a channel close
+        // terminates the worker immediately.
         if let Some(last) = last_pass {
             let deadline = last + interval;
-            if tokio::time::Instant::now() < deadline {
-                tokio::time::sleep_until(deadline).await;
+            while tokio::time::Instant::now() < deadline {
+                tokio::select! {
+                    biased;
+                    msg = rx.recv() => {
+                        if msg.is_none() {
+                            return;
+                        }
+                    }
+                    _ = tokio::time::sleep_until(deadline) => break,
+                }
             }
         }
-        let _ = pending.swap(false, Ordering::AcqRel);
+        while rx.try_recv().is_ok() {}
         let Some(registry) = registry.upgrade() else {
-            break;
+            return;
         };
-        registry.republish_advertisements_now().await;
-        last_pass = Some(tokio::time::Instant::now());
+        if registry.republish_advertisements_now().await {
+            last_pass = Some(tokio::time::Instant::now());
+        }
     }
 }
 
@@ -2235,7 +2237,7 @@ impl ModelRegistry {
                         verified_total_bytes = next_verified;
                         if newest
                             .as_ref()
-                            .is_none_or(|previous| record.issued_at > previous.issued_at)
+                            .is_none_or(|previous| record.issued_at >= previous.issued_at)
                         {
                             newest = Some(record);
                         }
@@ -2672,7 +2674,7 @@ impl ModelRegistry {
                     Ok(record)
                         if newest
                             .as_ref()
-                            .is_none_or(|previous| record.issued_at > previous.issued_at) =>
+                            .is_none_or(|previous| record.issued_at >= previous.issued_at) =>
                     {
                         newest = Some(record)
                     }
@@ -3118,10 +3120,11 @@ impl ModelRegistry {
         self.catalog_refresh_task.lock().await.is_some()
     }
 
-    async fn republish_advertisements_now(&self) {
+    async fn republish_advertisements_now(&self) -> bool {
         if !self.dht_publish_permitted() {
-            return;
+            return false;
         }
+        let mut published_any = false;
         // Aliases currently refreshed on the timer.
         let aliases = self
             .alias_refresh_tasks
@@ -3144,6 +3147,7 @@ impl ModelRegistry {
             let Some(model) = model else {
                 continue;
             };
+            published_any = true;
             refresh_signed_alias(
                 self.transport.as_ref(),
                 &self.identity,
@@ -3170,7 +3174,7 @@ impl ModelRegistry {
             Ok(provider) => provider,
             Err(error) => {
                 warn!(%error, "model registry: re-announcement provider id failed");
-                return;
+                return published_any;
             }
         };
         for cid in provider_cids {
@@ -3191,6 +3195,7 @@ impl ModelRegistry {
             let Some(model) = model else {
                 continue;
             };
+            published_any = true;
             refresh_signed_provider(
                 self.transport.as_ref(),
                 &self.identity,
@@ -3227,6 +3232,7 @@ impl ModelRegistry {
             if !still_active {
                 continue;
             }
+            published_any = true;
             refresh_signed_advertisement(self.transport.as_ref(), &self.identity, &caps).await;
         }
 
@@ -3238,8 +3244,9 @@ impl ModelRegistry {
         // does and no more.
         let catalog_timer_running = self.catalog_refresh_task.lock().await.is_some();
         if !self.dht_publish_permitted() || !catalog_timer_running {
-            return;
+            return published_any;
         }
+        published_any = true;
         if let Err(error) = publish_model_catalog(
             &self.transport,
             &self.identity,
@@ -3255,6 +3262,7 @@ impl ModelRegistry {
                 warn!(%error, "model registry: catalog re-announcement failed");
             }
         }
+        published_any
     }
 
     /// Mark `caps.model_cid` as loaded and start advertising. Returns
@@ -3374,8 +3382,14 @@ impl ModelRegistry {
                 warn!(%error, "could not resume the advertisement of a model that now fits");
             }
         }
-        if before != after && self.dht_publish_enabled() {
-            self.refresh_network_catalog().await;
+        if before != after {
+            {
+                let _gate = self.dht_publish_gate.lock().await;
+                if self.dht_publish_permitted() {
+                    self.refresh_network_catalog().await;
+                }
+            }
+            self.request_public_catalog_refresh();
         }
     }
 

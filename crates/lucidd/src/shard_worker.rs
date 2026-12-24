@@ -2680,15 +2680,22 @@ async fn assign_spawned_rpc_child_to_job(
                 "failed to stop ggml-rpc-server after a failed job assignment"
             );
         }
-        if tokio::time::timeout(MANAGED_RPC_REAP_TIMEOUT, child.wait())
-            .await
-            .is_err()
-        {
-            tracing::warn!(
-                port,
-                "ggml-rpc-server did not exit after a failed job assignment"
-            );
-            // Termination was already requested by `start_kill` above.
+        match tokio::time::timeout(MANAGED_RPC_REAP_TIMEOUT, child.wait()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(wait_error)) => {
+                tracing::warn!(
+                    %wait_error,
+                    port,
+                    "failed to wait for ggml-rpc-server after a failed job assignment"
+                );
+            }
+            Err(_) => {
+                tracing::warn!(
+                    port,
+                    "ggml-rpc-server did not exit after a failed job assignment"
+                );
+                // Termination was already requested by `start_kill` above.
+            }
         }
         return Err(error);
     }
@@ -2973,11 +2980,20 @@ async fn reap_managed_rpc_server(server: &mut ManagedRpcServer) {
         // wait never returns.
         #[cfg(windows)]
         drop(server.job.take());
-        if let Err(error) = server.child.kill().await {
-            #[cfg(not(windows))]
-            tracing::warn!(%error, port = server.port, "failed to kill the ggml-rpc-server guard");
-            #[cfg(windows)]
-            tracing::warn!(%error, port = server.port, "failed to kill ggml-rpc-server");
+        match tokio::time::timeout(MANAGED_RPC_REAP_TIMEOUT, server.child.kill()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                #[cfg(not(windows))]
+                tracing::warn!(%error, port = server.port, "failed to kill the ggml-rpc-server guard");
+                #[cfg(windows)]
+                tracing::warn!(%error, port = server.port, "failed to kill ggml-rpc-server");
+            }
+            Err(_) => {
+                tracing::warn!(
+                    port = server.port,
+                    "timed out waiting for fallback kill of ggml-rpc-server"
+                );
+            }
         }
     }
     // Close the kill-on-close job on every stop path, not only after a reap

@@ -345,7 +345,12 @@ fn worker_dispatch_error(error: WorkerError) -> RouterError {
 pub(crate) fn is_busy_dispatch_error(error: &RouterError) -> bool {
     match error {
         RouterError::Worker(WorkerError::Capacity) => true,
-        RouterError::Relay(reason) => reason.starts_with("peer refused: busy"),
+        RouterError::Relay(reason) => reason.strip_prefix("peer refused: ").is_some_and(|rest| {
+            rest == "busy"
+                || rest.starts_with("busy:")
+                || rest.starts_with("busy ")
+                || rest.starts_with("busy,")
+        }),
         _ => false,
     }
 }
@@ -4561,7 +4566,7 @@ const POLICY_REFUSAL_PREFIX: &str = "policy: ";
 /// still be authorized (revocation), serving must not be paused, and — once
 /// the job holds a slot — the remote ceiling must still cover it. Runs on
 /// every queue heartbeat and once more right before dispatch.
-fn recheck_queued_inbound(
+async fn recheck_queued_inbound(
     context: &InboundRelayContext,
     job: &SignedManifest<JobSpec>,
     delivering_peer: PeerId,
@@ -4590,6 +4595,25 @@ fn recheck_queued_inbound(
         .map_err(|reason| format!("{POLICY_REFUSAL_PREFIX}{reason}"))?;
     inbound_policy_allows(context, tier, model_id)
         .map_err(|reason| format!("{POLICY_REFUSAL_PREFIX}{reason}"))?;
+    let requested_cid = match &job.payload {
+        JobSpec::Inference(spec) => Some(spec.model_cid.as_str()),
+        JobSpec::Embedding(spec) => Some(spec.model_cid.as_str()),
+        _ => None,
+    };
+    if let Some(cid_hex) = requested_cid {
+        if let Ok(model_cid) = ModelCid::from_hex(cid_hex) {
+            if context
+                .registry
+                .local_unfit_reason(&model_cid)
+                .await
+                .is_some()
+            {
+                return Err(format!(
+                    "{POLICY_REFUSAL_PREFIX}this peer does not offer this model"
+                ));
+            }
+        }
+    }
     if matches!(&job.payload, JobSpec::Inference(spec) if spec.max_tokens.is_none_or(|n| n == 0 || n > context.policy.config().remote_max_tokens_ceiling()))
     {
         return Err("policy: remote max_tokens ceiling changed".into());
@@ -4925,7 +4949,9 @@ fn make_inbound_relay_stream_handler_with_context(
                                     &model_id,
                                     tier,
                                     false,
-                                ) {
+                                )
+                                .await
+                                {
                                     if let Some(guard) = telemetry_guard {
                                         guard.fail("refused");
                                     }
@@ -4976,6 +5002,7 @@ fn make_inbound_relay_stream_handler_with_context(
                 // drops the slot permit, which passes the slot on.
                 if let Err(reason) =
                     recheck_queued_inbound(&context, &job, delivering_peer, &model_id, tier, true)
+                        .await
                 {
                     if let Some(guard) = telemetry_guard {
                         guard.fail("refused");
@@ -5007,6 +5034,7 @@ fn make_inbound_relay_stream_handler_with_context(
             if sequence == 0 {
                 if let Err(reason) =
                     recheck_queued_inbound(&context, &job, delivering_peer, &model_id, tier, true)
+                        .await
                 {
                     let _ = send_pending_frame_before(
                         tier,
@@ -5496,7 +5524,8 @@ fn make_inbound_relay_handler_with_context_and_timeout(
                         }
                     }
                 };
-                recheck_queued_inbound(&context, &job, delivering_peer, &model_id, tier, true)?;
+                recheck_queued_inbound(&context, &job, delivering_peer, &model_id, tier, true)
+                    .await?;
                 let route_label = context.route_label(tier);
                 let telemetry_guard = context.telemetry.as_ref().map(|tracker| {
                     let guard = tracker.begin(if tier == PeerTier::PublicPool { "public" } else { "circle" }, &model_id);

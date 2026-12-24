@@ -1179,26 +1179,37 @@ const NVIDIA_SMI_TIMEOUT: Duration = Duration::from_secs(30);
 /// Wall-clock budget for one `reg.exe` query child.
 const REG_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Run a prepared child with stdout captured and a wall-clock timeout.
-/// On timeout the child is killed and reaped and its pipe reader joined.
-/// Returns `None` when the child cannot start or does not finish in time; a
-/// non-zero exit status is returned so each caller can decide what it means.
+/// Maximum bytes captured from a probe child's stdout (`nvidia-smi` / `reg.exe`).
+const MAX_PROBE_STDOUT_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Grace period to reap a killed probe child before detaching on wedged drivers.
+const PROBE_KILL_REAP_GRACE: Duration = Duration::from_millis(250);
+
+/// Run a prepared child with stdout captured (bounded to 4 MiB) and a strict
+/// wall-clock timeout covering both child exit and stdout pipe drainage.
+/// On timeout the child is killed and polled briefly; if a descendant holds
+/// stdout open or a driver hangs in uninterruptible sleep, the helper returns
+/// `None` within the deadline rather than blocking indefinitely.
 fn run_bounded_command(
     cmd: &mut std::process::Command,
     timeout: Duration,
 ) -> Option<std::process::Output> {
-    fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut buf);
-            }
-            buf
-        })
-    }
     cmd.stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = cmd.spawn().ok()?;
-    let stdout_reader = drain(child.stdout.take());
+    let stdout_pipe = child.stdout.take();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<Vec<u8>>>(1);
+    std::thread::spawn(move || {
+        let result = match stdout_pipe {
+            Some(pipe) => {
+                let mut buf = Vec::new();
+                pipe.take(MAX_PROBE_STDOUT_BYTES)
+                    .read_to_end(&mut buf)
+                    .map(|_| buf)
+            }
+            None => Ok(Vec::new()),
+        };
+        let _ = tx.send(result);
+    });
     let deadline = std::time::Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
@@ -1208,13 +1219,24 @@ fn run_bounded_command(
             }
             _ => {
                 let _ = child.kill();
-                let _ = child.wait();
-                let _ = stdout_reader.join();
+                let reap_deadline = std::time::Instant::now() + PROBE_KILL_REAP_GRACE;
+                while std::time::Instant::now() < reap_deadline {
+                    if !matches!(child.try_wait(), Ok(None)) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
                 return None;
             }
         }
     };
-    let stdout = stdout_reader.join().ok()?;
+    let remaining = deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .max(Duration::from_millis(100));
+    let stdout = match rx.recv_timeout(remaining) {
+        Ok(Ok(buf)) => buf,
+        _ => return None,
+    };
     Some(std::process::Output {
         status,
         stdout,
@@ -3884,6 +3906,19 @@ HKEY_LOCAL_MACHINE\HARDWARE\DEVICEMAP\VIDEO
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "timeout must kill and reap the child promptly"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_command_does_not_hang_when_descendant_holds_stdout_open() {
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 5 & echo done"]);
+        let started = std::time::Instant::now();
+        assert!(run_bounded_command(&mut cmd, Duration::from_millis(150)).is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "pipe drainage must stay bounded even when a descendant inherits stdout"
         );
     }
 

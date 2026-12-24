@@ -1404,6 +1404,81 @@ async fn peer_republisher_callback_does_not_keep_registry_alive() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn peer_republisher_callback_defers_auth_off_driver_thread_and_stops_on_drop() {
+    let transport = Arc::new(MockTransport::default());
+    let registry = registry_with_transport(&transport);
+    let auth_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let auth_calls_cb = Arc::clone(&auth_calls);
+    let auth_sentinel = Arc::new(());
+    let weak_sentinel = Arc::downgrade(&auth_sentinel);
+    let republisher = Arc::new(PeerRepublisher::new(
+        registry.clone(),
+        Arc::new(move |_| {
+            let _keep = &auth_sentinel;
+            auth_calls_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            true
+        }),
+    ));
+    let callback = republisher.callback();
+    drop(republisher);
+
+    // Invoking the callback must enqueue without executing `is_authorized`
+    // synchronously on the calling (swarm driver) thread.
+    callback(PeerId::random());
+    assert_eq!(
+        auth_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "callback must not run is_authorized synchronously on the swarm driver thread"
+    );
+
+    // Once the worker runs, it processes the queued peer; dropping the
+    // callback closes the channel and terminates the worker (releasing its
+    // `is_authorized` closure).
+    let processed = wait_for(
+        || auth_calls.load(std::sync::atomic::Ordering::SeqCst) == 1,
+        Duration::from_secs(1),
+        50,
+    )
+    .await;
+    assert!(processed, "worker should process queued peer authorization");
+
+    drop(callback);
+    let exited = wait_for(
+        || weak_sentinel.upgrade().is_none(),
+        Duration::from_secs(1),
+        50,
+    )
+    .await;
+    assert!(
+        exited,
+        "dropping the callback must terminate the worker task cleanly"
+    );
+}
+
+#[tokio::test]
+async fn set_local_fit_limit_signals_public_catalog_refresh_on_change() {
+    let transport = Arc::new(MockTransport::default());
+    let registry = registry_with_transport(&transport);
+    let cid = ModelCid([0x66; 32]);
+    let big = 20 * 1024 * 1024 * 1024_u64;
+    registry
+        .register_installed_content("big-pub", cid, "gguf", big)
+        .await
+        .unwrap();
+    let mut caps = sample_caps();
+    caps.model_id = "big-pub".to_string();
+    caps.model_cid = cid;
+    registry.advertise_loaded(caps).await.unwrap();
+
+    let wait_refresh = registry.public_catalog_refresh_requested();
+    tokio::pin!(wait_refresh);
+    registry.set_local_fit_limit(16 * 1024 * 1024 * 1024).await;
+    tokio::time::timeout(Duration::from_millis(200), wait_refresh)
+        .await
+        .expect("eligibility change must signal immediate public catalog refresh");
+}
+
+#[tokio::test(start_paused = true)]
 async fn installed_alias_refreshes_without_provider_opt_in() {
     let transport = Arc::new(MockTransport::default());
     let registry = ModelRegistry::with_refresh_interval(
