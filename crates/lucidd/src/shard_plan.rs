@@ -1294,13 +1294,23 @@ pub fn inspect_gguf_shard_metadata(path: &Path) -> Result<GgufShardMetadata> {
 
 /// Return a diagnostic reason when a GGUF header uses a metadata layout that
 /// `llama.cpp` cannot load (such as Ollama's native `qwen3vl` blobs missing
-/// `qwen3vl.rope.dimension_sections`). Non-GGUF or unreadable files return
-/// `None` so callers that only guard against known incompatible GGUFs do not
-/// reject unrelated fixtures.
+/// `qwen3vl.rope.dimension_sections`), or when it holds only a draft head for
+/// another model. Non-GGUF or unreadable files return `None` so callers that
+/// only guard against known incompatible GGUFs do not reject unrelated
+/// fixtures.
 pub fn gguf_llama_cpp_incompatibility(path: &Path) -> Option<String> {
-    let (file, file_size_bytes) = open_gguf_file(path).ok()?;
-    match read_gguf_metadata(&mut GgufHeaderReader::new(file, file_size_bytes, false)) {
-        Ok(_) => None,
+    match read_gguf_shards(path) {
+        Ok(inspected) => {
+            // A draft head carries its own late layers but not the model's
+            // first one. Reading the layers, not the name, also catches a
+            // renamed head and keeps full models that include theirs.
+            let first = inspected.tensors.iter().filter_map(|t| t.layer).min()?;
+            (first > 0).then(|| {
+                format!(
+                    "{LLAMA_CPP_INCOMPATIBLE_PREFIX} it holds only a draft head for another model, not a model that runs on its own"
+                )
+            })
+        }
         Err(error) => {
             let msg = error.to_string();
             msg.contains(LLAMA_CPP_INCOMPATIBLE_PREFIX).then_some(msg)

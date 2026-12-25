@@ -835,6 +835,78 @@ async fn verified_gguf_activates_only_when_a_local_llama_worker_is_configured() 
     assert_eq!(loaded[0].context_length, 16_384);
 }
 
+/// A two-layer GGUF holding one small tensor for each of `layers`.
+fn gguf_with_layers(layers: &[u32]) -> Vec<u8> {
+    fn text(file: &mut Vec<u8>, value: &str) {
+        file.extend_from_slice(&(value.len() as u64).to_le_bytes());
+        file.extend_from_slice(value.as_bytes());
+    }
+    let mut file = b"GGUF".to_vec();
+    file.extend_from_slice(&3_u32.to_le_bytes());
+    file.extend_from_slice(&(1 + layers.len() as u64).to_le_bytes());
+    file.extend_from_slice(&2_u64.to_le_bytes());
+    text(&mut file, "general.architecture");
+    file.extend_from_slice(&8_u32.to_le_bytes());
+    text(&mut file, "llama");
+    text(&mut file, "llama.block_count");
+    file.extend_from_slice(&4_u32.to_le_bytes());
+    file.extend_from_slice(&2_u32.to_le_bytes());
+    let names = std::iter::once("token_embd.weight".to_string())
+        .chain(layers.iter().map(|n| format!("blk.{n}.attn_norm.weight")));
+    for (index, name) in names.enumerate() {
+        text(&mut file, &name);
+        file.extend_from_slice(&1_u32.to_le_bytes()); // dimensions
+        file.extend_from_slice(&16_u64.to_le_bytes());
+        file.extend_from_slice(&0_u32.to_le_bytes()); // F32
+        file.extend_from_slice(&(64 * index as u64).to_le_bytes());
+    }
+    let data_start = file.len().div_ceil(32) * 32;
+    file.resize(data_start + 64 * (1 + layers.len()), 0);
+    file
+}
+
+#[tokio::test]
+async fn a_saved_draft_head_is_not_restored_as_a_model() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(ArtifactStore::new(temp.path().join("store")).unwrap());
+    let verified_dir = temp.path().join("verified");
+    let dht = Arc::new(TestDht::default());
+    let plane = |registry: Arc<ModelRegistry>| {
+        ContentPlane::new(
+            Arc::new(Discovery::new(Default::default()).unwrap()),
+            registry,
+            store.clone(),
+            verified_dir.clone(),
+            ContentPlaneConfig::default(),
+        )
+        .unwrap()
+    };
+    let before = plane(Arc::new(ModelRegistry::new(
+        NodeIdentity::generate(),
+        dht.clone(),
+    )));
+    // The layers decide, not the name: `chat-mtp` is a complete model that
+    // includes its own head, `renamed-head` is only a head.
+    for (alias, layers) in [("chat-mtp", vec![0, 1]), ("renamed-head", vec![1])] {
+        let bytes = gguf_with_layers(&layers);
+        let blob = store.add_blob(&bytes).unwrap();
+        let cid = ModelCid::from_hex(blob.as_str()).unwrap();
+        before
+            .register_installed(alias, cid, bytes.len() as u64, &None)
+            .await
+            .unwrap();
+    }
+
+    let registry = Arc::new(ModelRegistry::new(NodeIdentity::generate(), dht));
+    let restored = plane(registry.clone())
+        .restore_installed_catalog()
+        .await
+        .unwrap();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].model_id, "chat-mtp");
+    assert_eq!(registry.local_installed_async().await.len(), 1);
+}
+
 #[tokio::test]
 async fn catalog_failure_rolls_back_installed_and_loaded_registry_state() {
     let temp = tempfile::tempdir().unwrap();
