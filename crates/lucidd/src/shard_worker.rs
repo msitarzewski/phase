@@ -470,11 +470,27 @@ const SHARD_RPC_BRIDGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// The same checks re-run every [`SHARD_RPC_REAUTHORIZE_INTERVAL`] for as
 /// long as a session lives; the first failure drops the bridge connection
 /// (and with it the remote coordinator's RPC session) fail-closed.
-/// Cross-workload exclusion for inbound tensor services. Legacy text
-/// connections can coexist with one another; an image job requires all of
-/// them to be closed and denies new text connections until its lease ends.
+/// Cross-workload exclusion for inbound tensor services.
+///
+/// `ggml-rpc-server` answers one connection at a time, and a coordinator keeps
+/// its connection for as long as its model stays loaded. So text connections
+/// coexist only when they come from the same coordinator; another one is
+/// refused at once instead of waiting on a server that will not answer. An
+/// image job requires all of them to be closed and denies new text connections
+/// until its lease ends.
 #[derive(Clone, Default, Debug)]
-pub struct RpcWorkloadGate(Arc<std::sync::Mutex<(usize, bool)>>);
+pub struct RpcWorkloadGate(Arc<std::sync::Mutex<RpcWorkload>>);
+
+#[derive(Default, Debug)]
+struct RpcWorkload {
+    text: usize,
+    /// The coordinator behind the open text connections.
+    holder: Option<PeerId>,
+    image: bool,
+}
+
+/// Refusal for a coordinator that wants a helper another one is using.
+pub const SHARD_RPC_IN_USE: &str = "helper is in use by another computer";
 pub(crate) struct RpcWorkloadPermit {
     gate: RpcWorkloadGate,
     image: bool,
@@ -484,29 +500,41 @@ impl RpcWorkloadGate {
     /// slot or inbound image lease is in use. Text RPC connections persist
     /// with warm models, and do not independently imply active generation.
     pub fn public_cluster_idle(&self, queue: &crate::router::queue::SlotQueue) -> bool {
-        self.0.lock().is_ok_and(|state| !state.1) && queue.stats().active_slots == 0
+        self.0.lock().is_ok_and(|state| !state.image) && queue.stats().active_slots == 0
     }
     pub(crate) fn try_image(&self) -> Option<RpcWorkloadPermit> {
         let mut state = self.0.lock().ok()?;
-        if state.0 != 0 || state.1 {
+        if state.text != 0 || state.image {
             return None;
         }
-        state.1 = true;
+        state.image = true;
         Some(RpcWorkloadPermit {
             gate: self.clone(),
             image: true,
         })
     }
-    fn try_text(&self) -> Option<RpcWorkloadPermit> {
-        let mut state = self.0.lock().ok()?;
-        if state.1 {
-            return None;
+    fn try_text(&self, caller: PeerId) -> Result<RpcWorkloadPermit, &'static str> {
+        const RESERVED: &str = "GPU reserved for another workload";
+        let mut state = self.0.lock().map_err(|_| RESERVED)?;
+        if state.image {
+            return Err(RESERVED);
         }
-        state.0 = state.0.checked_add(1)?;
-        Some(RpcWorkloadPermit {
+        if state.holder.is_some_and(|holder| holder != caller) {
+            return Err(SHARD_RPC_IN_USE);
+        }
+        state.text = state.text.checked_add(1).ok_or(RESERVED)?;
+        state.holder = Some(caller);
+        Ok(RpcWorkloadPermit {
             gate: self.clone(),
             image: false,
         })
+    }
+
+    /// Whether a coordinator other than `caller` is using this helper.
+    pub fn in_use_by_other(&self, caller: &PeerId) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|state| state.holder.is_some_and(|holder| holder != *caller))
     }
 }
 #[cfg(test)]
@@ -536,17 +564,39 @@ mod rpc_workload_tests {
     #[test]
     fn text_connections_and_image_lease_never_overlap() {
         let gate = RpcWorkloadGate::default();
-        let a = gate.try_text().unwrap();
-        let b = gate.try_text().unwrap();
+        let caller = PeerId::random();
+        let a = gate.try_text(caller).unwrap();
+        let b = gate.try_text(caller).unwrap();
         assert!(gate.try_image().is_none());
         drop(a);
         assert!(gate.try_image().is_none());
         drop(b);
         let image = gate.try_image().unwrap();
-        assert!(gate.try_text().is_none());
+        assert!(gate.try_text(caller).is_err());
         assert!(gate.try_image().is_none());
         drop(image);
-        assert!(gate.try_text().is_some());
+        assert!(gate.try_text(caller).is_ok());
+    }
+
+    #[test]
+    fn one_coordinator_at_a_time_uses_the_text_service() {
+        let gate = RpcWorkloadGate::default();
+        let (first, second) = (PeerId::random(), PeerId::random());
+        assert!(!gate.in_use_by_other(&second));
+
+        let loading = gate.try_text(first).unwrap();
+        let serving = gate.try_text(first).unwrap();
+        assert!(!gate.in_use_by_other(&first));
+        assert!(gate.in_use_by_other(&second));
+        assert_eq!(gate.try_text(second).err(), Some(SHARD_RPC_IN_USE));
+
+        // It stays taken until the last of the holder's connections closes.
+        drop(loading);
+        assert_eq!(gate.try_text(second).err(), Some(SHARD_RPC_IN_USE));
+        drop(serving);
+        assert!(!gate.in_use_by_other(&second));
+        let _theirs = gate.try_text(second).unwrap();
+        assert_eq!(gate.try_text(first).err(), Some(SHARD_RPC_IN_USE));
     }
 }
 
@@ -554,9 +604,12 @@ impl Drop for RpcWorkloadPermit {
     fn drop(&mut self) {
         if let Ok(mut state) = self.gate.0.lock() {
             if self.image {
-                state.1 = false;
+                state.image = false;
             } else {
-                state.0 = state.0.saturating_sub(1);
+                state.text = state.text.saturating_sub(1);
+                if state.text == 0 {
+                    state.holder = None;
+                }
             }
         }
     }
@@ -593,8 +646,12 @@ pub fn make_opt_in_inbound_shard_rpc_handler_with_gate(
                 tracing::info!(peer = %caller, reason, "refusing shard rpc tunnel");
                 return ShardRpcAdmission::reject(reason);
             }
-            let Some(workload_permit) = workload_gate.try_text() else {
-                return ShardRpcAdmission::reject("GPU reserved for another workload");
+            let workload_permit = match workload_gate.try_text(caller) {
+                Ok(permit) => permit,
+                Err(reason) => {
+                    tracing::info!(peer = %caller, reason, "refusing shard rpc tunnel");
+                    return ShardRpcAdmission::reject(reason);
+                }
             };
             let connect = tokio::time::timeout(
                 SHARD_RPC_BRIDGE_CONNECT_TIMEOUT,
@@ -700,8 +757,12 @@ pub fn make_opt_in_inbound_shard_rpc_dedup_handler_with_gate(
                 tracing::info!(peer = %caller, reason, "refusing shard rpc dedup tunnel");
                 return ShardRpcAdmission::reject(reason);
             }
-            let Some(workload_permit) = workload_gate.try_text() else {
-                return ShardRpcAdmission::reject("GPU reserved for another workload");
+            let workload_permit = match workload_gate.try_text(caller) {
+                Ok(permit) => permit,
+                Err(reason) => {
+                    tracing::info!(peer = %caller, reason, "refusing shard rpc tunnel");
+                    return ShardRpcAdmission::reject(reason);
+                }
             };
             let connect = tokio::time::timeout(
                 SHARD_RPC_BRIDGE_CONNECT_TIMEOUT,
@@ -1693,6 +1754,8 @@ pub struct CapacityOfferSource {
     pub serving: Arc<dyn Fn() -> bool + Send + Sync>,
     /// Whether operator/circle work and image leases are idle.
     pub higher_priority_idle: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Whether a coordinator other than the given one is using this helper.
+    pub in_use_by_other: Arc<dyn Fn(&PeerId) -> bool + Send + Sync>,
     /// SHA-256 of the pinned RPC server binary lucidd manages, if any.
     pub rpc_runtime_sha256: Option<String>,
     /// Optional fallback `(device_name, hardware_summary)` from the local
@@ -1743,6 +1806,11 @@ pub fn make_capacity_offer_handler(
             };
             if let Some(reason) = shard_rpc_refusal(&policy, &node_config, &caller) {
                 return CapacityOfferReply::Refused(reason.to_string());
+            }
+            // Its memory is taken and its RPC server would not answer, so the
+            // caller must not plan with it, or copy slices to it, until then.
+            if (source.in_use_by_other)(&caller) {
+                return CapacityOfferReply::Refused(SHARD_RPC_IN_USE.to_string());
             }
             let Some(capacity) = (source.capacity)() else {
                 return CapacityOfferReply::Refused(
@@ -5067,6 +5135,7 @@ mod capacity_offer_tests {
             capacity: Arc::new(move || capacity.clone()),
             serving: Arc::new(move || serving.load(Ordering::SeqCst)),
             higher_priority_idle: Arc::new(|| true),
+            in_use_by_other: Arc::new(|_| false),
             rpc_runtime_sha256: Some("cd".repeat(32)),
             device_metadata: Arc::new(|| {
                 (
@@ -5294,6 +5363,37 @@ mod capacity_offer_tests {
             )
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn a_helper_offers_nothing_to_others_while_a_coordinator_uses_it() {
+        let holder = NodeIdentity::generate();
+        let waiting = NodeIdentity::generate();
+        let gate = RpcWorkloadGate::default();
+        let mut offers = source(Some(measured()), Arc::new(AtomicBool::new(true)));
+        let workload = gate.clone();
+        offers.in_use_by_other = Arc::new(move |caller| workload.in_use_by_other(caller));
+        let handler = make_capacity_offer_handler(
+            NodeIdentity::generate(),
+            policy_enrolling(&[&holder, &waiting]),
+            cluster_config(true),
+            offers,
+        );
+        let request = CapacityOfferRequest::random().unwrap();
+        let connection = gate.try_text(peer_id_of(&holder)).unwrap();
+        assert!(matches!(
+            ask(&handler, peer_id_of(&holder), &request).await,
+            CapacityOfferReply::Offer(_)
+        ));
+        assert!(matches!(
+            ask(&handler, peer_id_of(&waiting), &request).await,
+            CapacityOfferReply::Refused(reason) if reason == SHARD_RPC_IN_USE
+        ));
+        drop(connection);
+        assert!(matches!(
+            ask(&handler, peer_id_of(&waiting), &request).await,
+            CapacityOfferReply::Offer(_)
+        ));
     }
 
     #[tokio::test]

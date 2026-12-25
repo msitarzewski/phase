@@ -263,6 +263,66 @@ async fn missed_polls_drop_a_helper_only_after_three_and_refusals_drop_it_at_onc
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_helper_in_use_elsewhere_is_named_and_returns_when_it_is_free() {
+    let cluster = cluster(CID, 3, &[4, 4]);
+    let busy = cluster.helpers[0];
+    let offering = Behavior::Offer {
+        slices: 4,
+        serving: true,
+    };
+    let status = || cluster.handle.snapshot()[0].helpers[0].status;
+    cluster.poll().await;
+    cluster.poll().await;
+    let SpawnPlan::Ready(plan) = cluster.handle.spawn_plan(CID) else {
+        panic!("ready");
+    };
+
+    // Its next answer takes it out of the plan before anything is loaded.
+    cluster.transport.set(busy, Behavior::InUse);
+    cluster.poll().await;
+    let view = &cluster.handle.snapshot()[0];
+    assert_eq!(view.helpers[0].status, HelperStatus::InUse);
+    let reason = view.reason.clone().unwrap();
+    assert!(
+        reason.ends_with(&format!(
+            "in use by another computer: {}",
+            view.helpers[0].label
+        )),
+        "{reason}"
+    );
+    // The refusal may reach a remote requester, so it names no device.
+    let SpawnPlan::NotReady(refusal) = cluster.handle.spawn_plan(CID) else {
+        panic!("not ready without the busy helper");
+    };
+    assert!(refusal.ends_with("; a helper is in use by another computer"));
+    assert!(!refusal.contains(&view.helpers[0].label));
+
+    // Free again: it counts after the usual two offers.
+    cluster.transport.set(busy, offering);
+    cluster.poll().await;
+    cluster.poll().await;
+    assert_eq!(status(), HelperStatus::Online);
+    assert!(matches!(
+        cluster.handle.spawn_plan(CID),
+        SpawnPlan::Ready(_)
+    ));
+
+    // Found busy only while attaching: it stops counting at once, but is not
+    // benched like a helper that failed.
+    cluster
+        .handle
+        .report_load_failed(CID, plan.fingerprint(), &[], &[busy]);
+    assert_eq!(status(), HelperStatus::InUse);
+    cluster.poll().await;
+    cluster.poll().await;
+    assert_eq!(status(), HelperStatus::Online);
+    assert!(matches!(
+        cluster.handle.spawn_plan(CID),
+        SpawnPlan::Ready(_)
+    ));
+}
+
+#[tokio::test(start_paused = true)]
 async fn old_or_mismatched_helpers_are_marked_update_required() {
     let cluster = cluster(CID, 3, &[4, 4]);
     cluster
@@ -330,7 +390,7 @@ async fn a_lost_tunnel_drops_the_helper_at_once_and_a_failed_load_excludes_it() 
     let failed = second.helpers[0];
     cluster
         .handle
-        .report_load_failed(CID, second.fingerprint(), &[failed]);
+        .report_load_failed(CID, second.fingerprint(), &[failed], &[]);
     for _ in 0..3 {
         cluster.poll().await;
     }
@@ -672,7 +732,7 @@ async fn a_failed_load_with_nobody_to_blame_backs_the_plan_off_briefly() {
 
     cluster
         .handle
-        .report_load_failed(CID, plan.fingerprint(), &[]);
+        .report_load_failed(CID, plan.fingerprint(), &[], &[]);
     let SpawnPlan::NotReady(reason) = cluster.handle.spawn_plan(CID) else {
         panic!("the plan backs off");
     };

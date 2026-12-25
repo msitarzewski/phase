@@ -352,6 +352,9 @@
       if (reason.includes("paused") || reason.includes("battery")) {
         return { text: "Paused", tone: "warn" };
       }
+      if (reason.includes("in use")) {
+        return { text: "In use by another computer", tone: "warn" };
+      }
       return { text: "Refused", tone: "danger" };
     }
     if (meta.status === "update_required") {
@@ -2579,6 +2582,8 @@
         return " · refused";
       case "update_required":
         return " · update required";
+      case "in_use":
+        return " · in use by another computer";
       default:
         return status ? ` · ${status}` : "";
     }
@@ -6292,7 +6297,7 @@
                         <span
                           class="chip"
                           class:sharing={helper.status === "online"}
-                          class:warn={helper.status === "stale" || helper.status === "update_required"}
+                          class:warn={helper.status === "stale" || helper.status === "update_required" || helper.status === "in_use"}
                           class:danger={helper.status === "refused"}
                         >
                           {helper.label} · {formatSliceCount(helper.slices)}{helper.backend == null ? "" : ` · ${helper.backend.toUpperCase()}`}{helperStatusTag(helper.status)}
