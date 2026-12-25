@@ -1,5 +1,5 @@
 // Unit tests for the tool approval card, the "Always" restriction on browser
-// tools, the tool rollup's keys, and the MCP editor's hidden secrets, all in
+// tools, the tool rollup's keys, tool search, and the MCP editor's hidden secrets, all in
 // src/lib/chatClient.ts. Run with `npm test`.
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
@@ -7,13 +7,23 @@ import { describe, test } from "node:test";
 import {
   REDACTED_SECRET_PLACEHOLDER,
   REDACTED_SECRET_SENTINEL,
+  TOOL_SEARCH_GROUP_MAX,
+  TOOL_SEARCH_MIN_CHARS,
+  TOOL_SEARCH_NAME,
+  MAX_REQUEST_TOOL_BYTES,
+  MAX_REQUEST_TOOLS,
+  withLoadedTools,
+  answerToolSearch,
+  extractLeakedReActToolCall,
   canonicalToolArgsJson,
   formatToolArguments,
   isNeverAlwaysAllowTool,
   maskRedactedSecrets,
+  planToolSearch,
   renderStructuredOutput,
   restoreRedactedSecrets,
   toolArgsPreview,
+  type ActiveToolSpec,
 } from "../src/lib/chatClient.ts";
 
 // Hidden characters are built from code points so none sits raw in this file.
@@ -235,5 +245,122 @@ describe("redacted MCP secrets", () => {
     assert.deepEqual(values, {});
     assert.deepEqual(missing, ["API_TOKEN", "OTHER"]);
     assert.deepEqual(restoreRedactedSecrets({ KEY: REDACTED_SECRET_PLACEHOLDER }, undefined).missing, ["KEY"]);
+  });
+});
+
+describe("tool search", () => {
+  const spec = (name: string, source: string, description = "Do it. More words that are only sent once loaded."): ActiveToolSpec => ({
+    name,
+    display_name: name,
+    source,
+    safe_auto_approve: false,
+    definition: {
+      type: "function",
+      function: { name, description, parameters: { type: "object", properties: { a: { type: "string", description: "x".repeat(300) } } } },
+    },
+  });
+  const server = (slug: string, count: number, description?: string) =>
+    Array.from({ length: count }, (_, i) => spec(`mcp__${slug}__t${i}`, `MCP · ${slug}`, description));
+  const nameOf = (definition: unknown) => (definition as { function: { name: string } }).function.name;
+  const listOf = (search: unknown[]) => (search[0] as { function: { description: string } }).function.description;
+  const call = (name: string, args: unknown = {}) => ({ id: "c1", function: { name, arguments: args } });
+  const calculate = spec("calculate", "Built-in");
+
+  test("a few small MCP tools are sent in full, as before", () => {
+    const tools = [calculate, ...server("mini", 2)];
+    const plan = planToolSearch(tools);
+    assert.ok(JSON.stringify(tools).length < TOOL_SEARCH_MIN_CHARS);
+    assert.deepEqual(plan.direct, tools.map((t) => t.definition));
+    assert.deepEqual(plan.search, []);
+    assert.equal(plan.deferred.size, 0);
+    assert.equal(answerToolSearch(call(TOOL_SEARCH_NAME, { names: ["x"] }), plan.deferred, new Set(), []), null);
+  });
+
+  test("large MCP servers are listed by name; built-in tools stay direct", () => {
+    const tools = [calculate, ...server("web", 12)];
+    const plan = planToolSearch(tools);
+    assert.deepEqual(plan.direct.map(nameOf), ["calculate"]);
+    assert.deepEqual(plan.search.map(nameOf), [TOOL_SEARCH_NAME]);
+    for (const tool of tools.slice(1)) assert.ok(listOf(plan.search).includes(`- ${tool.name}: Do it\n`) || listOf(plan.search).endsWith(`- ${tool.name}: Do it`));
+    assert.ok(!listOf(plan.search).includes("only sent once loaded"));
+  });
+
+  test("loading only appends, and keeps the order tools were loaded in", () => {
+    const tools = [calculate, ...server("web", 12), ...server("db", 12)];
+    const { direct, search, deferred } = planToolSearch(tools);
+    const before = [...direct, ...search];
+    assert.deepEqual(withLoadedTools(before, [], deferred), before);
+    const after = withLoadedTools(before, ["mcp__db__t1", "mcp__web__t0", "mcp__gone__t9"], deferred);
+    assert.deepEqual(after.slice(0, before.length), before);
+    assert.deepEqual(after.slice(before.length).map(nameOf), ["mcp__db__t1", "mcp__web__t0"]);
+    assert.deepEqual(withLoadedTools(after, ["mcp__db__t2", "mcp__db__t1"], deferred).map(nameOf), [
+      ...after.map(nameOf),
+      "mcp__db__t2",
+    ]);
+  });
+
+  test("a request never outgrows lucidd's tool limits; the newest tools stay", () => {
+    const tools = [...Array.from({ length: 4 }, (_, i) => spec(`builtin_${i}`, "Built-in")), ...server("big", 60)];
+    const { direct, search, deferred } = planToolSearch(tools);
+    const all = withLoadedTools([...direct, ...search], deferred.keys(), deferred);
+    assert.equal(all.length, MAX_REQUEST_TOOLS);
+    assert.deepEqual(all.slice(0, 5).map(nameOf), ["builtin_0", "builtin_1", "builtin_2", "builtin_3", TOOL_SEARCH_NAME]);
+    assert.equal(nameOf(all[5]), "mcp__big__t1");
+    const next = answerToolSearch(call(TOOL_SEARCH_NAME, { names: ["mcp__big__t0"] }), deferred, new Set(all.map(nameOf)), all)!;
+    assert.equal(next.definitions.length, MAX_REQUEST_TOOLS);
+    assert.equal(nameOf(next.definitions.at(-1)), "mcp__big__t0");
+    assert.ok(!next.definitions.map(nameOf).includes("mcp__big__t1"));
+
+    // A server too large to load as a whole still brings the tool asked for.
+    const heavy = planToolSearch(server("heavy", 15, "é".repeat(2000).concat("x".repeat(3000))));
+    const some = answerToolSearch(call(TOOL_SEARCH_NAME, { names: ["mcp__heavy__t0"] }), heavy.deferred, new Set(), heavy.search)!;
+    assert.ok(new TextEncoder().encode(JSON.stringify(some.definitions)).length <= MAX_REQUEST_TOOL_BYTES + 100);
+    assert.ok(some.load.length < 15);
+    assert.equal(some.load.at(-1), "mcp__heavy__t0");
+    assert.deepEqual(some.definitions.slice(1).map(nameOf), some.load);
+    assert.ok(some.answer.startsWith(`Loaded: ${some.load.join(", ")}.`));
+  });
+
+  test("the list stays inside lucidd's description limit, or everything is sent", () => {
+    const wordy = planToolSearch(server("web", 60, "é".repeat(200)));
+    assert.equal(wordy.deferred.size, 60);
+    assert.ok(new TextEncoder().encode(listOf(wordy.search)).length <= 4096);
+    const long = server("s".repeat(60), 60);
+    const plan = planToolSearch(long);
+    assert.equal(plan.deferred.size, 0);
+    assert.equal(plan.direct.length, 60);
+  });
+
+  test("one search loads a whole small server, but only the named tool of a big one", () => {
+    const tools = [...server("web", TOOL_SEARCH_GROUP_MAX), ...server("big", TOOL_SEARCH_GROUP_MAX + 1)];
+    const { deferred, search } = planToolSearch(tools);
+    const offered = new Set([TOOL_SEARCH_NAME]);
+    const small = answerToolSearch(call(TOOL_SEARCH_NAME, { names: ["mcp__web__t3"] }), deferred, offered, search)!;
+    assert.deepEqual([...small.load].sort(), tools.slice(0, TOOL_SEARCH_GROUP_MAX).map((t) => t.name).sort());
+    assert.equal(small.load.at(-1), "mcp__web__t3");
+    assert.match(small.answer, /Nothing has run yet/);
+    const big = answerToolSearch(call(TOOL_SEARCH_NAME, { names: ["mcp__big__t3", "nope", 7] }), deferred, offered, search)!;
+    assert.deepEqual(big.load, ["mcp__big__t3"]);
+  });
+
+  test("unknown or missing names load nothing and list what exists", () => {
+    const { deferred } = planToolSearch(server("web", 12));
+    for (const args of [{ names: ["calculate"] }, { names: [] }, {}, null, "names"]) {
+      const result = answerToolSearch(call(TOOL_SEARCH_NAME, args), deferred, new Set([TOOL_SEARCH_NAME]), [])!;
+      assert.deepEqual(result.load, []);
+      assert.match(result.answer, /^No such tool\. Listed tools: mcp__web__t0, /);
+    }
+  });
+
+  test("a listed tool called before it is loaded is loaded, never run; other calls pass through", () => {
+    const { deferred } = planToolSearch(server("web", 12));
+    const early = answerToolSearch(call("mcp__web__t1", { a: "x" }), deferred, new Set([TOOL_SEARCH_NAME]), []);
+    assert.equal(early?.load.length, 12);
+    // Small models may write the call as text, for a tool they only saw listed.
+    const written = extractLeakedReActToolCall('{"name":"mcp__web__t1","arguments":{"a":"x"}}', new Set([TOOL_SEARCH_NAME, ...deferred.keys()]));
+    assert.equal(written?.function.name, "mcp__web__t1");
+    assert.equal(answerToolSearch(call("mcp__web__t1"), deferred, new Set([TOOL_SEARCH_NAME, "mcp__web__t1"]), []), null);
+    assert.equal(answerToolSearch(call("calculate"), deferred, new Set(["calculate"]), []), null);
+    assert.equal(answerToolSearch(call("run_shell"), deferred, new Set(), []), null);
   });
 });

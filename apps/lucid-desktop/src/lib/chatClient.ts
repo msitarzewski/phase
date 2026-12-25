@@ -2570,6 +2570,180 @@ export function extractLeakedReActToolCall(
   };
 }
 
+export const TOOL_SEARCH_NAME = "tool_search";
+/** MCP definitions shorter than this in total are simply sent with every request. */
+export const TOOL_SEARCH_MIN_CHARS = 4000;
+/** A server with at most this many tools loads as a whole, so one search is enough. */
+export const TOOL_SEARCH_GROUP_MAX = 15;
+/** Leaves room for the introduction: lucidd refuses a tool description above 4 KiB. */
+const TOOL_LIST_MAX_BYTES = 3500;
+/** lucidd refuses a request with more tools, or with larger definitions in total. */
+export const MAX_REQUEST_TOOLS = 64;
+export const MAX_REQUEST_TOOL_BYTES = 64 * 1024;
+
+export interface ToolSearchPlan {
+  /** Sent in full with every request. */
+  direct: unknown[];
+  /** The `tool_search` definition, when some tools are only listed. */
+  search: unknown[];
+  /** Tools the model knows by name only until it loads them. */
+  deferred: ReadonlyMap<string, ActiveToolSpec>;
+}
+
+/** The first sentence of a tool's description, at most `maxChars` long. */
+function toolSummary(tool: ActiveToolSpec, maxChars: number): string {
+  const fn = isRecord(tool.definition) ? tool.definition.function : null;
+  const text = isRecord(fn) && typeof fn.description === "string" ? fn.description : "";
+  const sentence = text.replace(/\s+/g, " ").trim().split(/[.!?:](?:\s|$)/, 1)[0] ?? "";
+  return sentence.length > maxChars ? `${sentence.slice(0, maxChars).trimEnd()}…` : sentence;
+}
+
+/**
+ * The model reads every tool definition before it can answer, even a "Hi".
+ * Large MCP servers are therefore only listed, one line per tool, until the
+ * model loads them with `tool_search`; it then calls them by their own names.
+ * This is the client-executed tool search of the OpenAI, Anthropic and Google
+ * APIs. Their `defer_loading` flag is not used, because local chat templates
+ * ignore it and would still print every definition.
+ */
+export function planToolSearch(tools: readonly ActiveToolSpec[]): ToolSearchPlan {
+  const mcp = tools.filter((tool) => tool.name.startsWith("mcp__"));
+  const list =
+    JSON.stringify(mcp.map((tool) => tool.definition)).length < TOOL_SEARCH_MIN_CHARS
+      ? undefined
+      : [90, 40, 0]
+          .map((maxChars) =>
+            mcp
+              .map((tool) => {
+                const summary = maxChars > 0 ? toolSummary(tool, maxChars) : "";
+                return summary ? `- ${tool.name}: ${summary}` : `- ${tool.name}`;
+              })
+              .join("\n"),
+          )
+          .find((text) => utf8Length(text) <= TOOL_LIST_MAX_BYTES);
+  if (list === undefined) {
+    return { direct: tools.map((tool) => tool.definition), search: [], deferred: new Map() };
+  }
+  const deferred = new Map(mcp.map((tool) => [tool.name, tool]));
+  return {
+    direct: tools.filter((tool) => !deferred.has(tool.name)).map((tool) => tool.definition),
+    search: [
+      {
+        type: "function",
+        function: {
+          name: TOOL_SEARCH_NAME,
+          description: `Get the instructions for tools listed here, only when the request needs them. Then call them by name. Listed tools:\n${list}`,
+          parameters: {
+            type: "object",
+            properties: {
+              names: {
+                type: "array",
+                items: { type: "string" },
+                description: "Exact names from the list; ask for all you expect to need at once",
+              },
+            },
+            required: ["names"],
+          },
+        },
+      },
+    ],
+    deferred,
+  };
+}
+
+/** The function name of a tool definition. */
+export function toolDefinitionName(definition: unknown): string | null {
+  const fn = isRecord(definition) ? definition.function : null;
+  return isRecord(fn) && typeof fn.name === "string" ? fn.name : null;
+}
+
+/**
+ * Adds the loaded tools after the ones that are always sent, in the order they
+ * were loaded, so loading only ever appends. When the request would get too
+ * big for lucidd, the tools loaded first make room for the newest.
+ */
+export function withLoadedTools(
+  definitions: readonly unknown[],
+  load: Iterable<string>,
+  deferred: ToolSearchPlan["deferred"],
+): unknown[] {
+  const fixed: unknown[] = [];
+  const names = new Set<string>();
+  for (const definition of definitions) {
+    const name = toolDefinitionName(definition);
+    if (name !== null && deferred.has(name)) names.add(name);
+    else fixed.push(definition);
+  }
+  for (const name of load) if (deferred.has(name)) names.add(name);
+  let count = 0;
+  let bytes = 0;
+  const fits = (definition: unknown) => {
+    const size = utf8Length(JSON.stringify(definition));
+    if (count >= MAX_REQUEST_TOOLS || bytes + size > MAX_REQUEST_TOOL_BYTES) return false;
+    count += 1;
+    bytes += size;
+    return true;
+  };
+  const always = fixed.filter(fits);
+  const loaded = [...names].reverse().map((name) => deferred.get(name)!.definition).filter(fits);
+  return [...always, ...loaded.reverse()];
+}
+
+export interface ToolSearchResult {
+  /** The tool result for the model. */
+  answer: string;
+  /** Loaded tools, offered from the next request on. */
+  load: string[];
+  /** The definitions to send from the next request on. */
+  definitions: unknown[];
+}
+
+/**
+ * Answers a `tool_search` call, or a call to a tool that is listed but was not
+ * offered yet (written out as JSON text: lucidd itself refuses a real call to a
+ * tool the request did not declare). Returns `null` for every other call.
+ * Nothing runs here.
+ */
+export function answerToolSearch(
+  call: ChatToolCall,
+  deferred: ToolSearchPlan["deferred"],
+  offered: ReadonlySet<string>,
+  definitions: readonly unknown[],
+): ToolSearchResult | null {
+  const { name, arguments: args } = call.function;
+  let wanted: unknown[];
+  if (name === TOOL_SEARCH_NAME && deferred.size > 0) {
+    const names = isRecord(args) ? args.names : undefined;
+    wanted = Array.isArray(names) ? names : [names];
+  } else if (deferred.has(name) && !offered.has(name)) {
+    wanted = [name];
+  } else {
+    return null;
+  }
+  const asked = new Set<string>();
+  const related = new Set<string>();
+  for (const item of wanted) {
+    const tool = typeof item === "string" ? deferred.get(item.trim()) : undefined;
+    if (!tool) continue;
+    asked.add(tool.name);
+    const server = [...deferred.values()].filter((other) => other.source === tool.source);
+    if (server.length <= TOOL_SEARCH_GROUP_MAX) for (const each of server) related.add(each.name);
+  }
+  // The tools asked for go last, so they stay when not everything fits.
+  const wantedNames = [...[...related].filter((each) => !asked.has(each)), ...asked];
+  const next = withLoadedTools(definitions, wantedNames, deferred);
+  const sent = new Set(next.map(toolDefinitionName));
+  const load = wantedNames.filter((each) => sent.has(each));
+  return {
+    answer:
+      load.length > 0
+        ? `Loaded: ${load.join(", ")}. Nothing has run yet: call them now by name.`
+        : `No such tool. Listed tools: ${[...deferred.keys()].join(", ")}`,
+    load,
+    definitions: next,
+  };
+}
+
 /** What the chat model learns from a finished capability call. */
 export function capabilityToolResult(artifact: CapabilityArtifact, ref: string | null): string {
   const provenance = {

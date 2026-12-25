@@ -403,6 +403,16 @@ export function withAttachmentManifest(
 }
 
 /**
+ * `content` followed by the local clock time. The time changes every minute,
+ * so it goes after everything that stays the same between requests.
+ */
+export function withLocalTime(content: string, now: Date, timeZone?: string): string {
+  const time = new Intl.DateTimeFormat("en-US", { hour: "numeric", minute: "2-digit", timeZone }).format(now);
+  // Newer runtimes put a narrow no-break space before AM/PM.
+  return `${content}\n\n[Local time: ${time.replace(/\s/g, " ")}]`;
+}
+
+/**
  * Builds the request messages for a turn: the system prompt alone in the
  * system message, the latest compaction summary as a history turn pair, the
  * in-history turns after that summary, and the new user turn, with older
