@@ -192,6 +192,106 @@ async fn public_cid_and_alias_selection_never_query_persistent_model_keys() {
     controller.shutdown().await;
 }
 
+#[tokio::test]
+async fn requests_of_one_public_turn_stay_with_one_provider() {
+    use crate::node_config::{NodeConfig, NodeConfigStore};
+
+    let identity = NodeIdentity::generate();
+    let transport = Arc::new(MockDht::default());
+    let registry = Arc::new(ModelRegistry::new(identity.clone(), transport.clone()));
+    let mut rendezvous = Vec::new();
+    for port in [12345, 12346] {
+        let provider_identity = NodeIdentity::generate();
+        let peer_id = peer_id_of(&provider_identity);
+        let provider = ModelRegistry::new(provider_identity, transport.clone());
+        provider.set_dht_publish_enabled(false);
+        let caps = sample_caps("shared", 42);
+        provider.advertise_loaded(caps.clone()).await.unwrap();
+        assert!(provider
+            .publish_public_catalog(&NodeConfig {
+                public_donate_enabled: true,
+                approved_provide_models: vec![caps.model_id],
+                ..Default::default()
+            })
+            .await
+            .unwrap());
+        rendezvous.push(phase_net::discovery::RendezvousPeer {
+            namespace: phase_net::discovery::PUBLIC_POOL_NAMESPACE.into(),
+            peer_id,
+            addresses: vec![format!("/ip4/127.0.0.1/tcp/{port}").parse().unwrap()],
+            ttl_seconds: 120,
+        });
+    }
+    registry
+        .refresh_public_pool_peers(PeerId::random(), rendezvous.clone())
+        .await;
+    let primary = discovery_for(&identity);
+    let controller = Arc::new(EphemeralPublicTransport::dedicated(
+        *primary.local_peer_id(),
+    ));
+    controller.reconcile(true).await.unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let evidence = Arc::new(
+        EvidenceRuntime::open(temp.path().join("evidence.log"), peer_id_of(&identity)).unwrap(),
+    );
+    let router = Router::new(
+        None,
+        registry,
+        Arc::new(PolicyEngine::new_for_tests(
+            PolicyConfig::default(),
+            PolicyState::default(),
+        )),
+        identity,
+        primary,
+    )
+    .with_evidence_runtime(evidence)
+    .with_public_config(NodeConfigStore::in_memory(NodeConfig {
+        public_consume_enabled: true,
+        ..Default::default()
+    }))
+    .with_public_transport(controller.clone());
+    let pick = |turn: Option<&'static str>| {
+        let router = &router;
+        async move {
+            match router.route_public_turn("shared", turn).await.0.via {
+                RouteVia::PublicPool { peer_id } => Some(peer_id),
+                RouteVia::Refused { .. } => None,
+                via => panic!("not a public route: {via:?}"),
+            }
+        }
+    };
+
+    let first = pick(Some("turn-1")).await.unwrap();
+    // The first provider gets busy, so other requests now prefer the second.
+    router.in_flight_by_peer.lock().unwrap().insert(first, 3);
+    let other = pick(None).await.unwrap();
+    assert_ne!(other, first);
+    assert_eq!(pick(Some("turn-1")).await, Some(first));
+    assert_eq!(pick(Some("turn-2")).await, Some(other));
+
+    // A turn whose provider is gone is refused, never sent to the other one.
+    let gone = PeerId::random();
+    router.remember_public_turn("turn-3", gone);
+    assert_eq!(pick(Some("turn-3")).await, None);
+    assert_eq!(pick(None).await, Some(other));
+
+    // Memory stays bounded; the oldest turn is dropped first.
+    for i in 0..MAX_TRACKED_PUBLIC_TURNS {
+        router.remember_public_turn(&format!("filler-{i}"), other);
+    }
+    assert_eq!(
+        router.public_turns.lock().unwrap().len(),
+        MAX_TRACKED_PUBLIC_TURNS
+    );
+    assert_eq!(router.public_turn_provider("turn-1"), None);
+    assert_eq!(router.public_turn_provider("filler-0"), Some(other));
+    // The second request of a turn pushes nobody else out.
+    router.remember_public_turn("filler-4095", other);
+    assert_eq!(router.public_turn_provider("filler-0"), Some(other));
+    assert_eq!(router.public_turn_provider("filler-4095"), Some(other));
+    controller.shutdown().await;
+}
+
 fn sample_caps(model_id: &str, cid_byte: u8) -> ModelCapabilities {
     ModelCapabilities::now(
         model_id,

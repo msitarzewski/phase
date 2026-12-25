@@ -1117,7 +1117,7 @@ body.kbd-open .agent-pop-foot { display:none; }
                     <span class="opts-row-title" data-i18n="webSearchOpt">Web search</span>
                     <span class="opts-row-sub" data-i18n="webSearchOptSub">Ground replies with live web results</span>
                   </div>
-                  <button id="web-toggle" class="switch" type="button" role="switch" aria-pressed="false" aria-checked="false" aria-label="Web search" title="Search the public web or fetch HTTPS URLs in your message via the gateway" data-i18n-title="webToggleTitle"></button>
+                  <button id="web-toggle" class="switch" type="button" role="switch" aria-pressed="false" aria-checked="false" aria-label="Web search" title="Search the public web or fetch HTTPS URLs in your message via the gateway. Follow-up searches include the topic of your chat." data-i18n-title="webToggleTitle"></button>
                 </div>
                 <div class="opts-row" id="web-key-wrap">
                   <div class="opts-row-copy">
@@ -1518,7 +1518,7 @@ const I18N = {
     chooseModel: "Choose public model", loadingModels: "Loading models…",
     availableModels: "Available public models", publicPoolModels: "Public Pool Models",
     noPublicModels: "No public models", waitingModels: "Waiting for models…",
-    webToggleTitle: "Search the public web or fetch HTTPS URLs in your message via the gateway",
+    webToggleTitle: "Search the public web or fetch HTTPS URLs in your message via the gateway. Follow-up searches include the topic of your chat.",
     web: "Web", keyBtnTitle: "Optional bring-your-own Brave or Tavily search key (this tab only)", key: "Key",
     connecting: "Connecting…", stopGenerating: "Stop generating", stop: "Stop",
     sendMessage: "Send message", send: "Send",
@@ -1573,8 +1573,8 @@ const I18N = {
     promptTooLongSingle: "This message exceeds the 32,768-character limit.",
     verifiedHelper: "Verified", localClock: "Local clock",
     provDrawerAria: "Receipt provenance", provRoute: "Execution receipt", provServedModel: "Served model", provTiming: "Timing",
-    provWebRetrieval: "Web retrieval", provEvidenceMatch: "Evidence match", provAuditMode: "Audit mode",
-    provEvidenceMatched: "Matched", provEvidenceWeak: "Partial match", provEvidenceOffTopic: "Off-topic — claims unverified",
+    provWebRetrieval: "Web retrieval", provEvidenceMatch: "Search results", provAuditMode: "Audit mode",
+    provEvidenceWeak: "may not match your question", provEvidenceOffTopic: "off-topic, claims unverified",
     provAuditCrossModel: "Independent cross-model audit", provAuditFreshContext: "Fresh-context audit (single model online)",
     verifyBtn: "Verify", verifyBtnAria: "Fact-check this reply against live web sources",
     verifyingStatus: "Fact-checking claims against live web…", verifyLabel: "LUCID · Fact-check",
@@ -1720,7 +1720,7 @@ const I18N = {
     chooseModel: "Elegir modelo público", loadingModels: "Cargando modelos…",
     availableModels: "Modelos públicos disponibles", publicPoolModels: "Modelos del Pool Público",
     noPublicModels: "Sin modelos públicos", waitingModels: "Esperando modelos…",
-    webToggleTitle: "Buscar en la web pública o leer URLs HTTPS de tu mensaje a través de la pasarela",
+    webToggleTitle: "Buscar en la web pública o leer URLs HTTPS de tu mensaje a través de la pasarela. Las búsquedas de seguimiento incluyen el tema de tu chat.",
     web: "Web", keyBtnTitle: "Clave opcional de Brave o Tavily (solo en esta pestaña)", key: "Clave",
     connecting: "Conectando…", stopGenerating: "Detener generación", stop: "Detener",
     sendMessage: "Enviar mensaje", send: "Enviar",
@@ -1806,7 +1806,7 @@ const I18N = {
     chooseModel: "Choisir un modèle public", loadingModels: "Chargement des modèles…",
     availableModels: "Modèles publics disponibles", publicPoolModels: "Modèles du Pool Public",
     noPublicModels: "Aucun modèle public", waitingModels: "En attente de modèles…",
-    webToggleTitle: "Rechercher sur le web ou lire les URL HTTPS de votre message via la passerelle",
+    webToggleTitle: "Rechercher sur le web ou lire les URL HTTPS de votre message via la passerelle. Les recherches de suivi incluent le sujet de votre discussion.",
     web: "Web", keyBtnTitle: "Clé API Brave ou Tavily facultative (cet onglet uniquement)", key: "Clé",
     connecting: "Connexion…", stopGenerating: "Arrêter la génération", stop: "Arrêter",
     sendMessage: "Envoyer le message", send: "Envoyer",
@@ -1892,7 +1892,7 @@ const I18N = {
     chooseModel: "Öffentliches Modell wählen", loadingModels: "Lade Modelle…",
     availableModels: "Verfügbare öffentliche Modelle", publicPoolModels: "Public-Pool-Modelle",
     noPublicModels: "Keine öffentlichen Modelle", waitingModels: "Warte auf Modelle…",
-    webToggleTitle: "Im Web suchen oder HTTPS-URLs deiner Nachricht über das Gateway abrufen",
+    webToggleTitle: "Im Web suchen oder HTTPS-URLs deiner Nachricht über das Gateway abrufen. Bei Folgefragen enthält die Suche auch das Thema deines Chats.",
     web: "Web", keyBtnTitle: "Optionaler eigener Brave- oder Tavily-Schlüssel (nur dieser Tab)", key: "Schlüssel",
     connecting: "Verbinde…", stopGenerating: "Generierung stoppen", stop: "Stopp",
     sendMessage: "Nachricht senden", send: "Senden",
@@ -1978,7 +1978,7 @@ const I18N = {
     chooseModel: "Escolher modelo público", loadingModels: "Carregando modelos…",
     availableModels: "Modelos públicos disponíveis", publicPoolModels: "Modelos do Pool Público",
     noPublicModels: "Sem modelos públicos", waitingModels: "Aguardando modelos…",
-    webToggleTitle: "Pesquisar na web pública ou buscar URLs HTTPS da mensagem pelo gateway",
+    webToggleTitle: "Pesquisar na web pública ou buscar URLs HTTPS da mensagem pelo gateway. As pesquisas de acompanhamento incluem o assunto da conversa.",
     web: "Web", keyBtnTitle: "Chave opcional Brave ou Tavily (apenas nesta aba)", key: "Chave",
     connecting: "Conectando…", stopGenerating: "Parar geração", stop: "Parar",
     sendMessage: "Enviar mensagem", send: "Enviar",
@@ -2064,7 +2064,7 @@ const I18N = {
     chooseModel: "Scegli modello pubblico", loadingModels: "Caricamento modelli…",
     availableModels: "Modelli pubblici disponibili", publicPoolModels: "Modelli del Pool Pubblico",
     noPublicModels: "Nessun modello pubblico", waitingModels: "In attesa di modelli…",
-    webToggleTitle: "Cerca sul web o recupera URL HTTPS del messaggio tramite il gateway",
+    webToggleTitle: "Cerca sul web o recupera URL HTTPS del messaggio tramite il gateway. Le ricerche successive includono l'argomento della chat.",
     web: "Web", keyBtnTitle: "Chiave API Brave o Tavily opzionale (solo questa scheda)", key: "Chiave",
     connecting: "Connessione…", stopGenerating: "Ferma generazione", stop: "Ferma",
     sendMessage: "Invia messaggio", send: "Invia",
@@ -2150,7 +2150,7 @@ const I18N = {
     chooseModel: "公開モデルを選択", loadingModels: "モデル読み込み中…",
     availableModels: "利用可能な公開モデル", publicPoolModels: "パブリックプール・モデル",
     noPublicModels: "利用可能なモデルなし", waitingModels: "モデル待機中…",
-    webToggleTitle: "ゲートウェイ経由で公開Web検索またはHTTPS URLを取得",
+    webToggleTitle: "ゲートウェイ経由で公開Web検索またはHTTPS URLを取得。続きの質問の検索には、チャットの話題も含まれます。",
     web: "Web", keyBtnTitle: "任意のBrave/Tavily検索キー（このタブのみ）", key: "キー",
     connecting: "接続中…", stopGenerating: "生成を停止", stop: "停止",
     sendMessage: "送信", send: "送信",
@@ -2236,7 +2236,7 @@ const I18N = {
     chooseModel: "공개 모델 선택", loadingModels: "모델 불러오는 중…",
     availableModels: "사용 가능한 공개 모델", publicPoolModels: "퍼블릭 풀 모델",
     noPublicModels: "공개 모델 없음", waitingModels: "모델 대기 중…",
-    webToggleTitle: "게이트웨이를 통해 공개 웹 검색 또는 HTTPS URL 가져오기",
+    webToggleTitle: "게이트웨이를 통해 공개 웹 검색 또는 HTTPS URL 가져오기. 후속 질문을 검색할 때는 채팅 주제도 포함됩니다.",
     web: "웹", keyBtnTitle: "선택 Brave/Tavily 검색 키 (이 탭 전용)", key: "키",
     connecting: "연결 중…", stopGenerating: "생성 중지", stop: "중지",
     sendMessage: "메시지 전송", send: "전송",
@@ -2322,7 +2322,7 @@ const I18N = {
     chooseModel: "选择公共模型", loadingModels: "正在加载模型…",
     availableModels: "可用公共模型", publicPoolModels: "公共算力池模型",
     noPublicModels: "暂无公共模型", waitingModels: "等待模型上线…",
-    webToggleTitle: "通过网关搜索公开网页或抓取消息中的 HTTPS 链接",
+    webToggleTitle: "通过网关搜索公开网页或抓取消息中的 HTTPS 链接。后续提问的搜索会包含聊天主题。",
     web: "联网", keyBtnTitle: "可选自带 Brave 或 Tavily 搜索密钥（仅当前标签页）", key: "密钥",
     connecting: "连接中…", stopGenerating: "停止生成", stop: "停止",
     sendMessage: "发送消息", send: "发送",
@@ -2408,7 +2408,7 @@ const I18N = {
     chooseModel: "اختر نموذجًا عامًا", loadingModels: "جارٍ تحميل النماذج…",
     availableModels: "النماذج العامة المتاحة", publicPoolModels: "نماذج المجمع العام",
     noPublicModels: "لا توجد نماذج عامة", waitingModels: "بانتظار النماذج…",
-    webToggleTitle: "ابحث في الويب العام أو اجلب روابط HTTPS في رسالتك عبر البوابة",
+    webToggleTitle: "ابحث في الويب العام أو اجلب روابط HTTPS في رسالتك عبر البوابة. تتضمن عمليات البحث اللاحقة موضوع محادثتك.",
     web: "الويب", keyBtnTitle: "مفتاح بحث Brave أو Tavily اختياري (لهذا التبويب فقط)", key: "مفتاح",
     connecting: "جارٍ الاتصال…", stopGenerating: "إيقاف التوليد", stop: "إيقاف",
     sendMessage: "إرسال الرسالة", send: "إرسال",
@@ -2494,7 +2494,7 @@ const I18N = {
     chooseModel: "पब्लिक मॉडल चुनें", loadingModels: "मॉडल लोड हो रहे हैं…",
     availableModels: "उपलब्ध पब्लिक मॉडल", publicPoolModels: "पब्लिक पूल मॉडल",
     noPublicModels: "कोई पब्लिक मॉडल नहीं", waitingModels: "मॉडल की प्रतीक्षा हो रही है…",
-    webToggleTitle: "गेटवे के ज़रिए सार्वजनिक वेब खोजें या अपने संदेश में मौजूद HTTPS URL फ़ेच करें",
+    webToggleTitle: "गेटवे के ज़रिए सार्वजनिक वेब खोजें या अपने संदेश में मौजूद HTTPS URL फ़ेच करें। आगे के सवालों की खोज में आपकी चैट का विषय भी शामिल होता है।",
     web: "वेब", keyBtnTitle: "वैकल्पिक अपनी Brave या Tavily सर्च कुंजी (केवल इस टैब में)", key: "कुंजी",
     connecting: "कनेक्ट हो रहा है…", stopGenerating: "जेनरेशन रोकें", stop: "रोकें",
     sendMessage: "संदेश भेजें", send: "भेजें",
@@ -2580,7 +2580,7 @@ const I18N = {
     chooseModel: "पब्लिक मॉडेल निवडा", loadingModels: "मॉडेल्स लोड होत आहेत…",
     availableModels: "उपलब्ध पब्लिक मॉडेल्स", publicPoolModels: "पब्लिक पूल मॉडेल्स",
     noPublicModels: "कोणतेही पब्लिक मॉडेल नाही", waitingModels: "मॉडेल्सची प्रतीक्षा करत आहे…",
-    webToggleTitle: "गेटवेद्वारे सार्वजनिक वेब शोधा किंवा तुमच्या संदेशातील HTTPS URL आणा",
+    webToggleTitle: "गेटवेद्वारे सार्वजनिक वेब शोधा किंवा तुमच्या संदेशातील HTTPS URL आणा. पुढील प्रश्नांच्या शोधात तुमच्या चॅटचा विषयही समाविष्ट असतो.",
     web: "वेब", keyBtnTitle: "पर्यायी स्वतःची Brave किंवा Tavily शोध की (फक्त या टॅबसाठी)", key: "की",
     connecting: "कनेक्ट होत आहे…", stopGenerating: "निर्मिती थांबवा", stop: "थांबवा",
     sendMessage: "संदेश पाठवा", send: "पाठवा",
@@ -3224,7 +3224,8 @@ function createChevronIcon() {
 /* Receipt provenance drawer (DOM APIs only; rebuilt on open so it follows the current language) */
 const RECEIPT_SPEC_URL = "https://github.com/msitarzewski/phase/blob/main/docs/RECEIPT-SPEC.md";
 const PROV_VERIFICATIONS = ["receipt_verified", "canary_qualified", "spot_checked", "unverified"];
-const PROV_RELEVANCES = ["matched", "weak", "off_topic"];
+// "matched" only means shared words, not a correct answer, so only warnings are shown.
+const PROV_RELEVANCES = ["weak", "off_topic"];
 function msField(v) {
   return typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.round(v) : null;
 }
@@ -3239,7 +3240,6 @@ function relevanceField(v) {
   return typeof v === "string" && PROV_RELEVANCES.includes(v) ? v : "";
 }
 function evidenceRelevanceText(r) {
-  if (r === "matched") return t("provEvidenceMatched");
   if (r === "weak") return t("provEvidenceWeak");
   if (r === "off_topic") return t("provEvidenceOffTopic");
   return "";
