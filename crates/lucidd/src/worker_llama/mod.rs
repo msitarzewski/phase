@@ -5564,6 +5564,37 @@ mod public_pool_tests {
     use phase_manifest::ManifestBuilder;
 
     #[tokio::test]
+    async fn a_gpu_order_never_relaxes_the_public_rules_for_helpers() {
+        use crate::cluster::quorum::test_support::cluster;
+        use crate::node_config::THIS_DEVICE;
+        use crate::registry::PublicTextPlacement::*;
+        let cid = "6464646464646464646464646464646464646464646464646464646464646464";
+        // The whole model fits on this device; one helper is online as well.
+        let fixture = cluster(cid, 64, &[4]);
+        fixture.poll().await;
+        fixture.poll().await;
+        let worker = LlamaCppWorker::new(
+            NodeIdentity::generate(),
+            LlamaCppConfig {
+                cluster_quorum: Some(fixture.handle.clone()),
+                ..Default::default()
+            },
+        );
+        let helper = fixture.helpers[0].to_string();
+        let place = |order: &[&str]| {
+            let order = order.iter().map(|id| id.to_string()).collect();
+            fixture.handle.set_gpu_order(order);
+            worker.public_text_placement(cid)
+        };
+        assert_eq!(worker.public_text_placement(cid), Local);
+        assert_eq!(place(&[THIS_DEVICE, &helper]), Local);
+        // Ahead of this device, the helper runs part of the model: strangers
+        // need its consent and a loaded instance, as for any split model.
+        assert_eq!(place(&[&helper, THIS_DEVICE]), Unavailable);
+        assert_eq!(place(&[]), Local);
+    }
+
+    #[tokio::test]
     async fn public_cluster_placement_requires_ready_enrolled_rpc_plan() {
         use crate::cluster::quorum::test_support::cluster;
         use crate::registry::PublicTextPlacement::*;

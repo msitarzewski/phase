@@ -1280,6 +1280,8 @@ struct SettingsPatch {
     cluster_pause_on_relayed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cluster_exclude_local: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cluster_gpu_order: Option<Vec<String>>,
     #[serde(skip_serializing)]
     chat_app_url: Option<String>,
     #[serde(skip_serializing)]
@@ -6415,6 +6417,14 @@ mod tests {
             parse(spread.clone()).daemon_payload().unwrap(),
             Some(spread)
         );
+
+        for order in [json!(["12D3KooWHelper", "local"]), json!([])] {
+            let gpu_order = json!({ "cluster_gpu_order": order });
+            assert_eq!(
+                parse(gpu_order.clone()).daemon_payload().unwrap(),
+                Some(gpu_order)
+            );
+        }
 
         let relay_only = json!({"cluster_pause_on_relayed": true});
         assert_eq!(

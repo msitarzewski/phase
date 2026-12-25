@@ -3684,6 +3684,7 @@ async fn settings_and_pool_aware_models_expose_spread_mode_relayed_guard_and_fit
     // 3. POST /api/lucid/settings updates spread_mode & pause_on_relayed live (zero restart).
     cluster.transport.set_path(cluster.helpers[0], "relayed");
     cluster.poll().await;
+    let gpu_order = serde_json::json!([cluster.helpers[0].to_string(), "local"]);
     let updated = send_with_bearer(
         &app,
         Method::POST,
@@ -3692,6 +3693,7 @@ async fn settings_and_pool_aware_models_expose_spread_mode_relayed_guard_and_fit
         Some(serde_json::json!({
             "cluster_spread_mode": "spread",
             "cluster_pause_on_relayed": true,
+            "cluster_gpu_order": gpu_order,
         })),
     )
     .await;
@@ -3699,6 +3701,7 @@ async fn settings_and_pool_aware_models_expose_spread_mode_relayed_guard_and_fit
     let updated = updated.json();
     assert_eq!(updated["cluster_spread_mode"], "spread");
     assert_eq!(updated["cluster_pause_on_relayed"], true);
+    assert_eq!(updated["cluster_gpu_order"], gpu_order);
     assert_eq!(updated["restart_required"], false);
 
     // Both GET /api/lucid/status and GET /api/lucid/cluster expose the updated fields.
@@ -3713,6 +3716,7 @@ async fn settings_and_pool_aware_models_expose_spread_mode_relayed_guard_and_fit
         .json();
     assert_eq!(cluster_resp["cluster_spread_mode"], "spread");
     assert_eq!(cluster_resp["cluster_pause_on_relayed"], true);
+    assert_eq!(cluster_resp["cluster_gpu_order"], gpu_order);
 
     // Relayed helper is now marked "paused_relayed" in /api/lucid/models pool summary!
     let models_paused = send_with_bearer(&app, Method::GET, "/api/lucid/models", token, None)

@@ -33,7 +33,7 @@
 //! - A helper joins while the model is ready: nothing moves mid-session.
 //!   The model is repacked only once no generation is running on it, it has
 //!   been idle for [`IDLE_REPACK_AFTER`] and the new plan needs fewer
-//!   helpers, or when the operator asks (`POST /api/lucid/cluster/rebalance`).
+//!   helpers or uses a GPU the operator ordered ahead, or when the operator asks (`POST /api/lucid/cluster/rebalance`).
 //!
 //! Public views carry labels (`Helper 1`), slice counts and backend names
 //! only: never PeerIds or addresses.
@@ -56,10 +56,10 @@ use tokio::time::Instant;
 use super::offer::{
     verify_capacity_offer, CapacityOfferRequest, HelperCapacity, VerifiedCapacityOffer,
 };
-use crate::node_config::{ClusterSpreadMode, NodeConfigStore};
+use crate::node_config::{ClusterSpreadMode, NodeConfigStore, THIS_DEVICE};
 use crate::shard_plan::{
-    inspect_gguf_shard_spec, plan_slice_quorum_with_options, GgufModelShardSpec, HelperSliceOffer,
-    QuorumState, SliceQuorumPlan,
+    gpu_order_rank, inspect_gguf_shard_spec, plan_slice_quorum_with_options, GgufModelShardSpec,
+    HelperSliceOffer, QuorumState, SliceQuorumPlan,
 };
 
 /// Poll interval for helpers that already count.
@@ -398,6 +398,8 @@ struct EngineState {
     /// When true, this coordinator's GPU holds zero transformer slices
     /// (`local_slices = 0`, output head only) so all layers run on helpers.
     exclude_local: bool,
+    /// Operator's GPU fill order (`NodeConfig::cluster_gpu_order`).
+    gpu_order: Vec<String>,
     /// Operator-assigned friendly names per helper PeerId.
     peer_labels: BTreeMap<String, String>,
     /// Peer-reported display/hardware metadata learned from circle capacity
@@ -596,6 +598,7 @@ impl QuorumHandle {
                     spread_mode: ClusterSpreadMode::LocalFirst,
                     pause_on_relayed: false,
                     exclude_local: false,
+                    gpu_order: Vec::new(),
                     peer_labels: BTreeMap::new(),
                     peer_metadata: BTreeMap::new(),
                     candidate_probed_at: HashMap::new(),
@@ -826,6 +829,28 @@ impl QuorumHandle {
                 false
             } else {
                 state.exclude_local = exclude;
+                let settings = self.shared.settings.clone();
+                reevaluate(&settings, &mut state, now, now_ms, true);
+                true
+            }
+        };
+        if changed {
+            self.publish();
+            self.shared.rebalance.notify_one();
+        }
+    }
+
+    /// Change the order GPUs are filled in without restarting the daemon,
+    /// immediately replanning all models.
+    pub fn set_gpu_order(&self, order: Vec<String>) {
+        let now = Instant::now();
+        let now_ms = self.now_ms();
+        let changed = {
+            let mut state = self.lock();
+            if state.gpu_order == order {
+                false
+            } else {
+                state.gpu_order = order;
                 let settings = self.shared.settings.clone();
                 reevaluate(&settings, &mut state, now, now_ms, true);
                 true
@@ -1324,6 +1349,7 @@ fn reevaluate(
         spread_mode,
         pause_on_relayed,
         exclude_local,
+        gpu_order,
         in_flight,
         ..
     } = state;
@@ -1347,6 +1373,7 @@ fn reevaluate(
             spread_mode,
             pause_on_relayed,
             exclude_local,
+            gpu_order,
             entry,
             now,
             now_ms,
@@ -1383,10 +1410,14 @@ fn reevaluate(
                     && candidate
                         .as_ref()
                         .is_some_and(|next| next.helpers.len() > active.helpers.len());
+                let prefers_another = spread_mode == ClusterSpreadMode::LocalFirst
+                    && candidate
+                        .as_ref()
+                        .is_some_and(|next| uses_a_preferred_gpu(gpu_order, active, next));
                 if !helpers_ok
                     || reshaped
                     || force
-                    || (idle && (fewer || spread_gained_helpers))
+                    || (idle && (fewer || spread_gained_helpers || prefers_another))
                     || (unused_spread_repack && spread_gained_helpers)
                 {
                     candidate
@@ -1407,6 +1438,27 @@ fn reevaluate(
         }
     }
     changes
+}
+
+/// Whether `next` adds a helper the operator ordered ahead of a GPU that
+/// `active` fills. This device's last slice does not count: it always stays.
+fn uses_a_preferred_gpu(
+    gpu_order: &[String],
+    active: &ActiveSlicePlan,
+    next: &ActiveSlicePlan,
+) -> bool {
+    let rank = |peer: &PeerId| gpu_order_rank(gpu_order, &peer.to_string());
+    let last_filled = active
+        .helpers
+        .iter()
+        .map(rank)
+        .chain((active.plan.local_slices > 1).then(|| gpu_order_rank(gpu_order, THIS_DEVICE)))
+        .max();
+    last_filled.is_some_and(|last| {
+        next.helpers
+            .iter()
+            .any(|peer| !active.helpers.contains(peer) && rank(peer) < last)
+    })
 }
 
 fn ready_plan(cid: &str, plan: &SliceQuorumPlan) -> Option<ActiveSlicePlan> {
@@ -1594,6 +1646,7 @@ impl QuorumEngine {
             state.spread_mode = cfg.cluster_spread_mode;
             state.pause_on_relayed = cfg.cluster_pause_on_relayed;
             state.exclude_local = cfg.cluster_exclude_local;
+            state.gpu_order = cfg.cluster_gpu_order;
             state.peer_labels = cfg.peer_labels;
         }
         Self {
@@ -2054,6 +2107,7 @@ fn plan_model(
     spread_mode: ClusterSpreadMode,
     pause_on_relayed: bool,
     exclude_local: bool,
+    gpu_order: &[String],
     entry: &ModelEntry,
     now: Instant,
     now_ms: u64,
@@ -2104,6 +2158,7 @@ fn plan_model(
             &lan_offers,
             spread_mode,
             exclude_local,
+            gpu_order,
         )
         .map_err(|error| error.to_string())?;
         if lan_plan.state == QuorumState::Ready {
@@ -2121,6 +2176,7 @@ fn plan_model(
                 &offers,
                 spread_mode,
                 exclude_local,
+                gpu_order,
             )
             .map_err(|error| error.to_string())?
         }
@@ -2137,6 +2193,7 @@ fn plan_model(
             &offers,
             spread_mode,
             exclude_local,
+            gpu_order,
         )
         .map_err(|error| error.to_string())?
     };

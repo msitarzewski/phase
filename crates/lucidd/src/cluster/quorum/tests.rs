@@ -627,6 +627,51 @@ async fn a_helper_whose_budget_shrinks_below_its_share_is_replanned() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_gpu_order_applies_live_and_moves_an_idle_model_back_to_a_returning_favourite() {
+    let cluster = cluster(CID, 6, &[4, 4]);
+    let [plain, favourite] = [cluster.helpers[0], cluster.helpers[1]];
+    cluster.poll().await;
+    cluster.poll().await;
+
+    let order = vec![
+        favourite.to_string(),
+        THIS_DEVICE.to_string(),
+        plain.to_string(),
+    ];
+    cluster.handle.set_gpu_order(order);
+    let ordered = ready_plan_of(&cluster);
+    assert_eq!(ordered.helpers, [favourite], "no restart, no poll needed");
+    assert_eq!(slices_held(&ordered, &favourite), 4);
+
+    // The favourite leaves: the other helper takes over.
+    cluster.transport.set(favourite, Behavior::Fail);
+    for _ in 0..3 {
+        cluster.poll().await;
+    }
+    let fallback = ready_plan_of(&cluster);
+    assert_eq!(fallback.helpers, [plain]);
+
+    // It returns while the model is in use, and is used again once idle.
+    cluster.transport.set(
+        favourite,
+        Behavior::Offer {
+            slices: 4,
+            serving: true,
+        },
+    );
+    cluster.handle.report_used(CID);
+    cluster.poll().await;
+    cluster.poll().await;
+    assert_eq!(
+        ready_plan_of(&cluster).fingerprint(),
+        fallback.fingerprint()
+    );
+    tokio::time::advance(IDLE_REPACK_AFTER + Duration::from_secs(1)).await;
+    cluster.poll().await;
+    assert_eq!(ready_plan_of(&cluster).helpers, [favourite]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_long_generation_is_never_repacked_as_idle() {
     let cluster = cluster(CID, 3, &[3, 3, 16]);
     let big = cluster.helpers[2];

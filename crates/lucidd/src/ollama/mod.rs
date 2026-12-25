@@ -2916,6 +2916,7 @@ async fn handle_consumer_status(State(state): State<AppState>, headers: HeaderMa
             "cluster_spread_mode": node_cfg.cluster_spread_mode,
             "cluster_pause_on_relayed": node_cfg.cluster_pause_on_relayed,
             "cluster_exclude_local": node_cfg.cluster_exclude_local,
+            "cluster_gpu_order": node_cfg.cluster_gpu_order,
             "disk_budget_bytes": node_cfg.disk_budget_bytes,
             "peer_labels": node_cfg.peer_labels,
             "providing_models": node_cfg.approved_provide_models,
@@ -4773,6 +4774,10 @@ struct SettingsUpdateRequest {
     /// Exclude this coordinator's GPU from slice placement (helpers-only pool).
     #[serde(default)]
     cluster_exclude_local: Option<bool>,
+    /// Order GPUs are filled in: helper PeerIds and `"local"` for this device.
+    /// An empty list goes back to the automatic order.
+    #[serde(default)]
+    cluster_gpu_order: Option<Vec<String>>,
     /// Replaces every per-model slice-count override (`model CID → N`).
     #[serde(default)]
     cluster_slice_overrides: Option<std::collections::BTreeMap<String, u32>>,
@@ -4917,6 +4922,9 @@ async fn handle_control_settings(
         if let Some(exclude_local) = req.cluster_exclude_local {
             cfg.cluster_exclude_local = exclude_local;
         }
+        if let Some(order) = req.cluster_gpu_order.clone() {
+            cfg.cluster_gpu_order = order;
+        }
         if let Some(budget) = req.cluster_helper_budget_bytes {
             cfg.cluster_helper_budget_bytes = budget.filter(|bytes| *bytes > 0);
         }
@@ -4996,6 +5004,9 @@ async fn handle_control_settings(
         if node_cfg.cluster_exclude_local != prev_cfg.cluster_exclude_local {
             quorum.set_exclude_local(node_cfg.cluster_exclude_local);
         }
+        if node_cfg.cluster_gpu_order != prev_cfg.cluster_gpu_order {
+            quorum.set_gpu_order(node_cfg.cluster_gpu_order.clone());
+        }
     }
 
     if !rpc_config_changed
@@ -5066,6 +5077,9 @@ async fn handle_control_settings(
                 }
                 if req.cluster_exclude_local.is_some() {
                     cfg.cluster_exclude_local = prev_cfg.cluster_exclude_local;
+                }
+                if req.cluster_gpu_order.is_some() {
+                    cfg.cluster_gpu_order = prev_cfg.cluster_gpu_order.clone();
                 }
                 if req.cluster_helper_budget_bytes.is_some() {
                     cfg.cluster_helper_budget_bytes = prev_cfg.cluster_helper_budget_bytes;
@@ -5161,6 +5175,7 @@ async fn handle_control_settings(
             "cluster_spread_mode": node_cfg.cluster_spread_mode,
             "cluster_pause_on_relayed": node_cfg.cluster_pause_on_relayed,
             "cluster_exclude_local": node_cfg.cluster_exclude_local,
+            "cluster_gpu_order": node_cfg.cluster_gpu_order,
             "cluster_slice_overrides": node_cfg.cluster_slice_overrides,
             "restart_required": rpc_config_changed,
             "policy": {
@@ -5469,6 +5484,7 @@ async fn handle_control_cluster(
             "cluster_spread_mode": node_cfg.cluster_spread_mode,
             "cluster_pause_on_relayed": node_cfg.cluster_pause_on_relayed,
             "cluster_exclude_local": node_cfg.cluster_exclude_local,
+            "cluster_gpu_order": node_cfg.cluster_gpu_order,
             "cluster_slice_overrides": node_cfg.cluster_slice_overrides,
             "quorum": quorum_views,
             "active_rpc_offload": state.router.local_worker_uses_rpc_offload(),
