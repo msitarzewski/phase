@@ -232,6 +232,47 @@ pub type BlobStreamHandler = Arc<
         + 'static,
 >;
 
+type BlobRequestFilter = Arc<dyn Fn(&PeerId, &BlobStreamRequest) -> bool + Send + Sync>;
+
+/// Inbound `/phase/blob/1.0.0` handler for content the owner is sending to
+/// specific peers right now, separate from the general content handler set by
+/// [`Discovery::set_blob_stream_handler`].
+///
+/// Phase-net consults it before the general handler. A peer the peer filter
+/// refuses is treated exactly as if this handler were not installed, so with
+/// general serving off its stream is dropped before anything is read. A
+/// request the request filter refuses falls through to the general handler.
+/// Streams it does serve are exempt from the per-peer blob egress cap, which
+/// bounds what peers can pull on their own initiative; stream-count admission
+/// still applies.
+#[derive(Clone)]
+pub struct BlobTransferHandler {
+    accepts_peer: Arc<dyn Fn(&PeerId) -> bool + Send + Sync>,
+    accepts_request: BlobRequestFilter,
+    serve: BlobStreamHandler,
+}
+
+impl BlobTransferHandler {
+    pub fn new(
+        accepts_peer: impl Fn(&PeerId) -> bool + Send + Sync + 'static,
+        accepts_request: impl Fn(&PeerId, &BlobStreamRequest) -> bool + Send + Sync + 'static,
+        serve: BlobStreamHandler,
+    ) -> Self {
+        Self {
+            accepts_peer: Arc::new(accepts_peer),
+            accepts_request: Arc::new(accepts_request),
+            serve,
+        }
+    }
+}
+
+impl std::fmt::Debug for BlobTransferHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlobTransferHandler")
+            .finish_non_exhaustive()
+    }
+}
+
 /// Peer-connection callback. Fired once for every newly established libp2p
 /// connection, after its first Identify has registered the peer's addresses
 /// with Kademlia, with the authenticated remote `PeerId`. The callback runs on
@@ -1540,6 +1581,10 @@ pub struct ReachabilitySnapshot {
     pub observed_addresses: Vec<Multiaddr>,
     pub external_addresses: Vec<Multiaddr>,
     pub connections: Vec<ReachabilityConnection>,
+    /// Peers with at least one direct connection whose remote address is on a
+    /// private network: a LAN, link-local, loopback or CGNAT/overlay address.
+    /// Relayed connections never count.
+    pub local_network_peers: Vec<PeerId>,
 }
 
 /// A peer's currently known direct LAN routes from mDNS discovery.
@@ -1832,6 +1877,7 @@ pub struct Discovery {
     job_relay_stream_control: libp2p_stream::Control,
     job_relay_stream_handler: Arc<RwLock<Option<JobRelayStreamHandler>>>,
     blob_stream_handler: Arc<RwLock<Option<BlobStreamHandler>>>,
+    blob_transfer_handler: Arc<RwLock<Option<BlobTransferHandler>>>,
     /// Notified once per connection, after the first Identify on it has
     /// been processed. `None` → no callback.
     peer_connect_handler: Arc<std::sync::RwLock<Option<PeerConnectHandler>>>,
@@ -2127,6 +2173,8 @@ impl Discovery {
             Arc::new(RwLock::new(None));
         let blob_stream_handler: Arc<RwLock<Option<BlobStreamHandler>>> =
             Arc::new(RwLock::new(None));
+        let blob_transfer_handler: Arc<RwLock<Option<BlobTransferHandler>>> =
+            Arc::new(RwLock::new(None));
         let peer_connect_handler: Arc<std::sync::RwLock<Option<PeerConnectHandler>>> =
             Arc::new(std::sync::RwLock::new(None));
         let shard_stage_handler: Arc<RwLock<Option<ShardStageHandler>>> =
@@ -2205,6 +2253,7 @@ impl Discovery {
             incoming_tasks.spawn(run_incoming_blob_streams(
                 incoming_blob_streams,
                 blob_stream_handler.clone(),
+                blob_transfer_handler.clone(),
                 inbound_stream_admission.clone(),
             ));
             incoming_tasks.spawn(run_incoming_shard_stage_streams(
@@ -2359,6 +2408,7 @@ impl Discovery {
             job_relay_stream_control,
             job_relay_stream_handler,
             blob_stream_handler,
+            blob_transfer_handler,
             peer_connect_handler,
             shard_stage_handler,
             pair_handler,
@@ -3009,6 +3059,17 @@ impl Discovery {
             .blob_stream_handler
             .write()
             .map_err(|_| anyhow!("blob stream handler lock poisoned"))?;
+        *slot = handler;
+        Ok(())
+    }
+
+    /// Install or clear the handler for transfers this node is making to
+    /// specific peers. See [`BlobTransferHandler`].
+    pub fn set_blob_transfer_handler(&self, handler: Option<BlobTransferHandler>) -> Result<()> {
+        let mut slot = self
+            .blob_transfer_handler
+            .write()
+            .map_err(|_| anyhow!("blob transfer handler lock poisoned"))?;
         *slot = handler;
         Ok(())
     }
@@ -3930,6 +3991,7 @@ where
 async fn run_incoming_blob_streams(
     mut incoming: libp2p_stream::IncomingStreams,
     handler_slot: Arc<RwLock<Option<BlobStreamHandler>>>,
+    transfer_slot: Arc<RwLock<Option<BlobTransferHandler>>>,
     admission: Arc<InboundStreamAdmission>,
 ) {
     while let Some((peer, stream)) = incoming.next().await {
@@ -3937,7 +3999,12 @@ async fn run_incoming_blob_streams(
             .read()
             .map(|handler| handler.is_some())
             .unwrap_or(false);
-        if !serving_enabled {
+        let transfer = transfer_slot
+            .read()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .filter(|transfer| (transfer.accepts_peer)(&peer));
+        if !serving_enabled && transfer.is_none() {
             debug!(peer = %peer, "dropping inbound blob stream while content serving is disabled");
             drop(stream);
             continue;
@@ -3949,7 +4016,8 @@ async fn run_incoming_blob_streams(
         };
         let handler_slot = handler_slot.clone();
         tokio::spawn(async move {
-            if let Err(error) = serve_incoming_blob_stream(peer, stream, handler_slot, permit).await
+            if let Err(error) =
+                serve_incoming_blob_stream(peer, stream, handler_slot, transfer, permit).await
             {
                 warn!(peer = %peer, error = %error, "blob inbound stream failed");
             }
@@ -4709,6 +4777,7 @@ async fn serve_incoming_blob_stream(
     peer: PeerId,
     mut stream: libp2p::swarm::Stream,
     handler_slot: Arc<RwLock<Option<BlobStreamHandler>>>,
+    transfer: Option<BlobTransferHandler>,
     admission_permit: InboundStreamPermit,
 ) -> Result<()> {
     let request: BlobStreamRequest = tokio::time::timeout(
@@ -4732,10 +4801,15 @@ async fn serve_incoming_blob_stream(
         return Ok(());
     }
 
-    let handler = handler_slot
-        .read()
-        .map_err(|_| anyhow!("blob stream handler lock poisoned"))?
-        .clone();
+    let transfer = transfer.filter(|transfer| (transfer.accepts_request)(&peer, &request));
+    let metered = transfer.is_none();
+    let handler = match transfer {
+        Some(transfer) => Some(transfer.serve),
+        None => handler_slot
+            .read()
+            .map_err(|_| anyhow!("blob stream handler lock poisoned"))?
+            .clone(),
+    };
     let Some(handler) = handler else {
         let rejection = BlobStreamFrame {
             schema_version: crate::protocol::BLOB_STREAM_SCHEMA_VERSION,
@@ -4777,12 +4851,13 @@ async fn serve_incoming_blob_stream(
                     break Err(anyhow::Error::new(error));
                 }
                 if let BlobStreamFrameKind::Chunk { bytes, .. } = &frame.kind {
-                    if tokio::time::timeout_at(
-                        deadline,
-                        admission_permit.wait_for_blob_budget(bytes.len()),
-                    )
-                    .await
-                    .is_err()
+                    if metered
+                        && tokio::time::timeout_at(
+                            deadline,
+                            admission_permit.wait_for_blob_budget(bytes.len()),
+                        )
+                        .await
+                        .is_err()
                     {
                         break Ok(());
                     }
@@ -4828,6 +4903,8 @@ struct Driver {
     nat_reachability: NatReachability,
     observed_addresses: Vec<Multiaddr>,
     connection_paths: HashMap<ConnectionId, ReachabilityConnection>,
+    /// Direct connections whose remote address is on a private network.
+    local_connections: HashSet<ConnectionId>,
     ping_failures: HashMap<ConnectionId, u8>,
     peer_transport_metrics: Arc<RwLock<HashMap<PeerId, PeerTransportMetrics>>>,
     local_bootstrap: bool,
@@ -5251,6 +5328,7 @@ impl Driver {
             nat_reachability: NatReachability::Unknown,
             observed_addresses: Vec::new(),
             connection_paths: HashMap::new(),
+            local_connections: HashSet::new(),
             ping_failures: HashMap::new(),
             peer_transport_metrics,
             local_bootstrap,
@@ -5959,6 +6037,9 @@ impl Driver {
                 } else {
                     ReachabilityPath::Direct
                 };
+                if !endpoint.is_relayed() && is_local_bind(endpoint.get_remote_address()) {
+                    self.local_connections.insert(connection_id);
+                }
                 self.connection_paths
                     .insert(connection_id, ReachabilityConnection { peer_id, path });
                 info!(%peer_id, ?path, "Connected to peer");
@@ -5988,6 +6069,7 @@ impl Driver {
                 ..
             } => {
                 self.connection_paths.remove(&connection_id);
+                self.local_connections.remove(&connection_id);
                 self.ping_failures.remove(&connection_id);
                 self.peer_connect_notified.remove(&connection_id);
                 let best_remaining = self
@@ -6319,6 +6401,22 @@ impl Driver {
             .max_by_key(|path| reachability_path_rank(*path))
             .unwrap_or(ReachabilityPath::Unknown);
 
+        // Over Tor an inbound connection arrives from the local Tor process, so
+        // a loopback address there says nothing about where the peer is.
+        let local_network_peers = if self.reachability.tor_socks5.is_some() {
+            Vec::new()
+        } else {
+            let mut peers = self
+                .local_connections
+                .iter()
+                .filter_map(|id| self.connection_paths.get(id))
+                .map(|connection| connection.peer_id)
+                .collect::<Vec<_>>();
+            peers.sort_unstable();
+            peers.dedup();
+            peers
+        };
+
         ReachabilitySnapshot {
             role: self.reachability.role,
             outbound_only: self.reachability.outbound_only,
@@ -6329,6 +6427,7 @@ impl Driver {
             observed_addresses,
             external_addresses,
             connections,
+            local_network_peers,
         }
     }
 

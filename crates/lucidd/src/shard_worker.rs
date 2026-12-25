@@ -35,10 +35,11 @@ use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use phase_identity::NodeIdentity;
 use phase_net::{
-    CapacityOfferHandler, CapacityOfferReply, Discovery, PeerId, ShardHydrateHandler,
-    ShardHydrateReply, ShardRpcAdmission, ShardRpcHandler, ShardRpcLocalEndpoint,
-    ShardStageHandler, ShardStageRequest, ShardStageResponse, ShardStageResponseKind,
-    SHARD_STAGE_DEFAULT_IDLE_TIMEOUT_MS, SHARD_STAGE_MAX_PAYLOAD_BYTES, SHARD_STAGE_SCHEMA_VERSION,
+    BlobStreamFrameKind, BlobStreamRequest, CapacityOfferHandler, CapacityOfferReply, Discovery,
+    PeerId, ShardHydrateHandler, ShardHydrateReply, ShardRpcAdmission, ShardRpcHandler,
+    ShardRpcLocalEndpoint, ShardStageHandler, ShardStageRequest, ShardStageResponse,
+    ShardStageResponseKind, SHARD_STAGE_DEFAULT_IDLE_TIMEOUT_MS, SHARD_STAGE_MAX_PAYLOAD_BYTES,
+    SHARD_STAGE_SCHEMA_VERSION,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt as _;
@@ -762,6 +763,15 @@ pub fn make_opt_in_inbound_shard_rpc_dedup_handler_with_gate(
 const DEFAULT_SLICE_CACHE_BUDGET_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 /// Concurrent HTTP Range tensor downloads per hydration job.
 const HYDRATION_HTTP_CONCURRENCY: usize = 4;
+/// Streams a helper opens to its coordinator per hydration job. A node admits
+/// four streams per peer across all workloads, so this leaves room for chats.
+const COORDINATOR_PULL_STREAMS: usize = 2;
+/// Most bytes one of those streams carries, so an interruption costs little.
+const COORDINATOR_PULL_SPAN_BYTES: u64 = 512 * 1024 * 1024;
+/// Longest one such stream may take. Silence ends it much sooner.
+const COORDINATOR_PULL_DEADLINE: Duration = Duration::from_secs(45 * 60);
+/// Attempts in a row that may fetch nothing before the helper gives up.
+const COORDINATOR_PULL_IDLE_ATTEMPTS: u32 = 3;
 
 /// Enrolled control message sent over `/phase/shard-hydrate/1.0.0`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -917,9 +927,13 @@ fn ensure_slice_cache_v2(slice_cache_dir: &Path) -> Result<()> {
 }
 
 /// Helper-side engine that hydrates assigned layer tensors from local verified
-/// GGUFs or allowlisted HTTPS Range sources with fail-closed SHA-256 verification.
+/// GGUFs, the coordinator itself, or an allowlisted HTTPS Range source, with
+/// fail-closed SHA-256 verification. The coordinator decides between the last
+/// two: it names an HTTPS source only for helpers off its local network.
 pub struct ShardHydrationEngine {
     local_peer: PeerId,
+    /// Weak: the network handle owns the handler that owns this engine.
+    coordinator_pull: Option<std::sync::Weak<Discovery>>,
     slice_cache_dir: PathBuf,
     verified_models_dir: Option<PathBuf>,
     tor_mode: bool,
@@ -940,12 +954,20 @@ impl ShardHydrationEngine {
         }
         Self {
             local_peer,
+            coordinator_pull: None,
             slice_cache_dir,
             verified_models_dir,
             tor_mode,
             next_job_id: std::sync::atomic::AtomicU64::new(1),
             jobs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         }
+    }
+
+    /// Fetch slices from the coordinator over the existing peer connection
+    /// when it names no HTTPS source.
+    pub fn with_coordinator_pull(mut self, discovery: &Arc<Discovery>) -> Self {
+        self.coordinator_pull = Some(Arc::downgrade(discovery));
+        self
     }
 
     pub async fn handle_request(
@@ -1245,7 +1267,28 @@ impl ShardHydrationEngine {
             return;
         }
 
-        // 2. Direct HTTPS Range hydration (hard-blocked in Tor mode!).
+        // 2. The coordinator, over the connection this request came in on.
+        let coordinator = self
+            .coordinator_pull
+            .as_ref()
+            .filter(|_| source_url.is_none())
+            .and_then(std::sync::Weak::upgrade);
+        if let Some(discovery) = coordinator {
+            let failure = self
+                .pull_from_coordinator(&discovery, job_id, &job_key, missing, &mut cancel_rx)
+                .await;
+            if *cancel_rx.borrow() {
+                self.mark_job_state(job_id, &job_key, "cancelled", None);
+            } else if let Some(error) = failure {
+                tracing::warn!(model_cid = %model_cid, %error, "could not fetch every slice from the coordinator");
+                self.mark_job_state(job_id, &job_key, "partial", Some(error));
+            } else {
+                self.mark_job_state(job_id, &job_key, "ready", None);
+            }
+            return;
+        }
+
+        // 3. Direct HTTPS Range hydration (hard-blocked in Tor mode!).
         if self.tor_mode {
             self.mark_job_state(
                 job_id,
@@ -1356,6 +1399,149 @@ impl ShardHydrationEngine {
         }
     }
 
+    /// Fetch `missing` from the coordinator. Returns why anything is still
+    /// missing, or `None` when everything arrived and verified.
+    async fn pull_from_coordinator(
+        &self,
+        discovery: &Discovery,
+        job_id: u64,
+        job_key: &(PeerId, String),
+        mut missing: Vec<SliceTensorEntry>,
+        cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Option<String> {
+        use futures_util::StreamExt as _;
+
+        let mut idle_attempts = 0;
+        loop {
+            let before = missing.len();
+            let pulls = futures_util::stream::iter(crate::worker_llama::rpc_peers::slice_spans(
+                missing,
+                COORDINATOR_PULL_SPAN_BYTES,
+            ))
+            .map(|span| self.pull_span(discovery, job_id, job_key, span))
+            .buffer_unordered(COORDINATOR_PULL_STREAMS)
+            .collect::<Vec<_>>();
+            let results = tokio::select! {
+                // Dropping the transfers closes their streams.
+                _ = cancel_rx.wait_for(|cancelled| *cancelled) => return None,
+                results = pulls => results,
+            };
+            missing = Vec::new();
+            let mut error = None;
+            for (left, failure) in results {
+                missing.extend(left);
+                error = error.or(failure);
+            }
+            if missing.is_empty() {
+                return None;
+            }
+            idle_attempts = if missing.len() < before {
+                0
+            } else {
+                idle_attempts + 1
+            };
+            if idle_attempts >= COORDINATOR_PULL_IDLE_ATTEMPTS {
+                return Some(error.unwrap_or_else(|| "the coordinator sent no slices".to_string()));
+            }
+            tokio::select! {
+                _ = cancel_rx.wait_for(|cancelled| *cancelled) => return None,
+                () = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+        }
+    }
+
+    /// Fetch one run of tensors on one stream, saving each as it completes.
+    /// Returns the tensors that did not make it and why.
+    async fn pull_span(
+        &self,
+        discovery: &Discovery,
+        job_id: u64,
+        job_key: &(PeerId, String),
+        span: Vec<SliceTensorEntry>,
+    ) -> (Vec<SliceTensorEntry>, Option<String>) {
+        let mut done = 0;
+        let result = self
+            .stream_span(discovery, job_id, job_key, &span, &mut done)
+            .await;
+        match result {
+            Ok(()) => (Vec::new(), None),
+            Err(error) => (span[done..].to_vec(), Some(format!("{error:#}"))),
+        }
+    }
+
+    async fn stream_span(
+        &self,
+        discovery: &Discovery,
+        job_id: u64,
+        job_key: &(PeerId, String),
+        span: &[SliceTensorEntry],
+        done: &mut usize,
+    ) -> Result<()> {
+        let (coordinator, model_cid) = job_key;
+        let (start, end) = crate::worker_llama::rpc_peers::span_range(span);
+        let content_id: [u8; 32] = hex::decode(model_cid)?
+            .try_into()
+            .map_err(|_| anyhow!("model CID is not 32 bytes"))?;
+        let deadline_ms = u64::try_from(COORDINATOR_PULL_DEADLINE.as_millis())?;
+        let mut stream = discovery
+            .open_blob_stream(
+                *coordinator,
+                BlobStreamRequest {
+                    schema_version: phase_net::BLOB_STREAM_SCHEMA_VERSION,
+                    content_id,
+                    offset: start,
+                    deadline_unix_ms: unix_time_ms().saturating_add(deadline_ms),
+                    idle_timeout_ms: phase_net::BLOB_STREAM_DEFAULT_IDLE_TIMEOUT_MS,
+                    metadata: crate::worker_llama::rpc_peers::slice_request_metadata(end - start),
+                },
+            )
+            .await?;
+        match stream.next_frame().await?.kind {
+            BlobStreamFrameKind::Accepted { total_size, .. } if total_size == end => {}
+            BlobStreamFrameKind::Rejected { reason } => {
+                bail!("the coordinator refused to send slices: {reason}")
+            }
+            _ => bail!("the coordinator offered a different byte range"),
+        }
+
+        // `chunk[at..]` is received but not yet used; it starts at `cursor`.
+        let mut cursor = start;
+        let mut chunk: Vec<u8> = Vec::new();
+        let mut at = 0;
+        for entry in span {
+            if entry.offset < cursor {
+                bail!("slice {} overlaps the one before it", entry.name);
+            }
+            let mut slice = IncomingSlice::create(&self.slice_cache_dir, entry).await?;
+            while slice.remaining > 0 {
+                if at == chunk.len() {
+                    let BlobStreamFrameKind::Chunk { bytes, .. } = stream.next_frame().await?.kind
+                    else {
+                        bail!("the coordinator ended slice {} early", entry.name);
+                    };
+                    chunk = bytes;
+                    at = 0;
+                }
+                let available = chunk.len() - at;
+                let skip = usize::try_from(entry.offset.saturating_sub(cursor))
+                    .unwrap_or(available)
+                    .min(available);
+                let take = usize::try_from(slice.remaining)
+                    .unwrap_or(available)
+                    .min(available - skip);
+                slice.write(&chunk[at + skip..at + skip + take]).await?;
+                at += skip + take;
+                cursor += (skip + take) as u64;
+            }
+            slice.finish(entry).await?;
+            self.record_tensor_ready(job_id, job_key, &entry.sha256_hex, entry.size, true);
+            *done += 1;
+        }
+        // Everything is saved; reading `Eof` only closes the stream cleanly.
+        let _ = stream.next_frame().await;
+        Ok(())
+    }
+
     fn record_tensor_ready(
         &self,
         job_id: u64,
@@ -1398,6 +1584,65 @@ impl ShardHydrationEngine {
                 }
             }
         }
+    }
+}
+
+/// A slice being received: staged beside the cache, and moved into it only
+/// after its SHA-256 matches.
+struct IncomingSlice {
+    staging: TempFileGuard,
+    staged_at: PathBuf,
+    destination: PathBuf,
+    file: tokio::fs::File,
+    sha: Sha256,
+    remaining: u64,
+}
+
+impl IncomingSlice {
+    async fn create(slice_cache_dir: &Path, entry: &SliceTensorEntry) -> Result<Self> {
+        let staged_at = slice_cache_dir.join(format!(
+            ".{}.{}.{}.tmp",
+            entry.sha256_hex,
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let staging = TempFileGuard::new(staged_at.clone());
+        let file = tokio::fs::File::create(&staged_at).await?;
+        Ok(Self {
+            staging,
+            staged_at,
+            destination: slice_cache_dir.join(&entry.sha256_hex),
+            file,
+            sha: Sha256::new(),
+            remaining: entry.size,
+        })
+    }
+
+    async fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        self.sha.update(bytes);
+        self.file.write_all(bytes).await?;
+        self.remaining = self
+            .remaining
+            .checked_sub(bytes.len() as u64)
+            .context("slice received more bytes than expected")?;
+        Ok(())
+    }
+
+    async fn finish(mut self, entry: &SliceTensorEntry) -> Result<()> {
+        self.file.flush().await?;
+        drop(self.file);
+        if self.remaining != 0 || hex::encode(self.sha.finalize()) != entry.sha256_hex {
+            bail!("SHA-256 verification failed for slice {}", entry.name);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ =
+                std::fs::set_permissions(&self.staged_at, std::fs::Permissions::from_mode(0o600));
+        }
+        tokio::fs::rename(&self.staged_at, &self.destination).await?;
+        self.staging.defuse();
+        Ok(())
     }
 }
 
