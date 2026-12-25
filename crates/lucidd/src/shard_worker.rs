@@ -1646,6 +1646,20 @@ impl IncomingSlice {
     }
 }
 
+/// The operator's `budget` for saved slices, lowered so they never use the disk
+/// space this computer needs for itself. Slices already saved count as room,
+/// because older ones are replaced first. `free_disk` is 0 when unknown.
+fn slice_cache_budget(budget: u64, saved: u64, free_disk: u64) -> u64 {
+    if free_disk == 0 {
+        return budget;
+    }
+    budget.min(
+        saved
+            .saturating_add(free_disk)
+            .saturating_sub(crate::runtime_manager::MIN_OS_DISK_RESERVE_BYTES),
+    )
+}
+
 fn slice_cache_total_bytes(slice_cache_dir: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(slice_cache_dir) else {
         return 0;
@@ -1693,6 +1707,21 @@ pub fn make_shard_hydrate_handler(
                 .snapshot()
                 .disk_budget_bytes
                 .unwrap_or(DEFAULT_SLICE_CACHE_BUDGET_BYTES);
+            let budget = match &req {
+                ShardHydrateControlRequest::Start { .. } => {
+                    let dir = engine.slice_cache_dir.clone();
+                    tokio::task::spawn_blocking(move || {
+                        slice_cache_budget(
+                            budget,
+                            slice_cache_total_bytes(&dir),
+                            crate::starter_models::free_disk_bytes(&dir),
+                        )
+                    })
+                    .await
+                    .unwrap_or(0)
+                }
+                _ => budget,
+            };
             match engine.handle_request(caller, req, budget).await {
                 Ok(resp) => match serde_json::to_vec(&resp) {
                     Ok(bytes) => ShardHydrateReply::Ok(bytes),
@@ -5573,6 +5602,23 @@ mod capacity_offer_tests {
             reason.starts_with("invalid capacity offer request"),
             "{reason}"
         );
+    }
+
+    #[test]
+    fn saved_slices_leave_the_computer_its_free_disk_space() {
+        const GIB: u64 = 1 << 30;
+        // Plenty of room: the operator's budget decides.
+        assert_eq!(slice_cache_budget(64 * GIB, 0, 500 * GIB), 64 * GIB);
+        // A nearly full disk: 20 GiB stay free, whatever the budget says.
+        assert_eq!(slice_cache_budget(64 * GIB, 0, 34 * GIB), 14 * GIB);
+        // Filling the cache does not lower the limit any further.
+        assert_eq!(slice_cache_budget(64 * GIB, 14 * GIB, 20 * GIB), 14 * GIB);
+        // Below the reserve, saved slices give space back; then none are kept.
+        assert_eq!(slice_cache_budget(64 * GIB, 14 * GIB, 10 * GIB), 4 * GIB);
+        assert_eq!(slice_cache_budget(64 * GIB, 0, 10 * GIB), 0);
+        // A smaller budget still wins, and unknown free space changes nothing.
+        assert_eq!(slice_cache_budget(GIB, 0, 500 * GIB), GIB);
+        assert_eq!(slice_cache_budget(64 * GIB, 0, 0), 64 * GIB);
     }
 
     #[test]
