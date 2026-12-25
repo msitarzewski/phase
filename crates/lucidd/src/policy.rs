@@ -72,7 +72,9 @@ pub struct PolicyConfig {
     pub auto_pause_on_battery: bool,
 
     /// Pause serving remote requests when *any* monitored thermal sensor
-    /// crosses this threshold in Celsius. `None` disables the check.
+    /// crosses this threshold in Celsius. `None` disables the check and is
+    /// saved as `inf`: TOML has no null, and a missing key means the default.
+    #[serde(with = "thermal_threshold")]
     pub auto_pause_on_thermal_threshold_c: Option<f32>,
 
     /// Informational only at the policy layer — the router (M5) reads this
@@ -130,6 +132,18 @@ pub struct PolicyConfig {
 /// before signing (`ollama::max_tokens_for_route`), so a long local reply
 /// limit never reaches a peer.
 pub const MAX_REMOTE_MAX_TOKENS: u32 = 8192;
+
+mod thermal_threshold {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(limit: &Option<f32>, out: S) -> Result<S::Ok, S::Error> {
+        out.serialize_f32(limit.unwrap_or(f32::INFINITY))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<Option<f32>, D::Error> {
+        Ok(Option::<f32>::deserialize(input)?.filter(|limit| limit.is_finite()))
+    }
+}
 
 impl Default for PolicyConfig {
     fn default() -> Self {
@@ -1482,6 +1496,20 @@ mod tests {
                 }
             }
         );
+    }
+
+    #[test]
+    fn a_thermal_limit_that_is_off_stays_off_after_saving() {
+        let mut config = cfg();
+        for limit in [None, Some(82.5)] {
+            config.auto_pause_on_thermal_threshold_c = limit;
+            let saved = toml::to_string_pretty(&config).unwrap();
+            let loaded: PolicyConfig = toml::from_str(&saved).unwrap();
+            assert_eq!(loaded, config, "{saved}");
+        }
+        // A file that never mentions the limit still gets the default.
+        let untouched: PolicyConfig = toml::from_str("manual_pause = false").unwrap();
+        assert_eq!(untouched.auto_pause_on_thermal_threshold_c, Some(75.0));
     }
 
     #[test]
