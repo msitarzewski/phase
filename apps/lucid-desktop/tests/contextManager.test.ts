@@ -9,6 +9,7 @@ import {
   DEFAULT_IMAGE_TOKENS,
   DEFAULT_OUTPUT_TOKENS,
   MIN_REPLY_TOKENS,
+  aboutLucid,
   applyCalibration,
   attachmentManifest,
   buildCompactionRequest,
@@ -757,5 +758,31 @@ describe("tool-loop guard", () => {
     assert.equal(fit.fits, false);
     assert.equal(fit.droppedMessages, 2, "the guard tried the sliding window first");
     assert.ok(fit.estimatedTokens > 2000);
+  });
+});
+
+describe("what the model is told about LUCID", () => {
+  const about = (publicPool: boolean, ...userTexts: string[]) =>
+    aboutLucid({ model: "qwen3:8b", publicPool, userTexts });
+
+  test("names the model and where it really runs", () => {
+    const own = about(false, "Where are you hosted?");
+    assert.match(own, /model "qwen3:8b"/);
+    assert.match(own, /user's own computer or on computers in their Trusted Circle/);
+    assert.doesNotMatch(own, /volunteer|Public Pool/);
+
+    const pool = about(true, "Where are you hosted?");
+    assert.match(pool, /volunteer's computer can read this conversation/);
+    assert.doesNotMatch(pool, /user's own computer/);
+    for (const text of [own, pool]) assert.match(text, /company that trained the model does not host it/);
+  });
+
+  test("adds the details only once the user names LUCID or Phase", () => {
+    for (const text of ["How do I share my GPU with LUCID?", "LUCIDとは何ですか", "phasebased.net?", "was ist PLASM"]) {
+      assert.match(about(false, text, "and then?"), /Who can use this computer\?/, text);
+    }
+    for (const text of ["Hi", "an elucidated answer", "phased rollout"]) {
+      assert.doesNotMatch(about(false, text), /Who can use this computer\?/, text);
+    }
   });
 });

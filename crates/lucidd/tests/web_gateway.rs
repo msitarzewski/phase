@@ -904,6 +904,9 @@ async fn web_gateway_web_search_grounds_prompt_sanitizes_sources_and_keeps_text_
     assert_eq!(recorded[0].messages[0].role, "system");
     let sys = &recorded[0].messages[0].content;
     assert!(sys.contains("Current UTC date:"));
+    assert!(sys.contains("answered by the AI model \"public-model\""));
+    assert!(sys.contains("The company that trained the model does not host it"));
+    assert!(sys.contains("Who can use this computer?"));
     assert!(sys.contains("do NOT call them fictional"));
     assert!(sys.contains("supersede") || sys.contains("even if an earlier turn"));
     let user_msg = &recorded[0].messages[1].content;
