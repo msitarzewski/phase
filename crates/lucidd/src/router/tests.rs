@@ -192,6 +192,132 @@ async fn public_cid_and_alias_selection_never_query_persistent_model_keys() {
     controller.shutdown().await;
 }
 
+#[tokio::test]
+async fn requests_of_one_public_turn_stay_with_one_provider() {
+    use crate::node_config::{NodeConfig, NodeConfigStore};
+
+    let identity = NodeIdentity::generate();
+    let transport = Arc::new(MockDht::default());
+    let registry = Arc::new(ModelRegistry::new(identity.clone(), transport.clone()));
+    let mut rendezvous = Vec::new();
+    for port in [12345, 12346] {
+        let provider_identity = NodeIdentity::generate();
+        let peer_id = peer_id_of(&provider_identity);
+        let provider = ModelRegistry::new(provider_identity, transport.clone());
+        provider.set_dht_publish_enabled(false);
+        let caps = sample_caps("shared", 42);
+        provider.advertise_loaded(caps.clone()).await.unwrap();
+        assert!(provider
+            .publish_public_catalog(&NodeConfig {
+                public_donate_enabled: true,
+                approved_provide_models: vec![caps.model_id],
+                ..Default::default()
+            })
+            .await
+            .unwrap());
+        rendezvous.push(phase_net::discovery::RendezvousPeer {
+            namespace: phase_net::discovery::PUBLIC_POOL_NAMESPACE.into(),
+            peer_id,
+            addresses: vec![format!("/ip4/127.0.0.1/tcp/{port}").parse().unwrap()],
+            ttl_seconds: 120,
+        });
+    }
+    registry
+        .refresh_public_pool_peers(PeerId::random(), rendezvous.clone())
+        .await;
+    let primary = discovery_for(&identity);
+    let controller = Arc::new(EphemeralPublicTransport::dedicated(
+        *primary.local_peer_id(),
+    ));
+    controller.reconcile(true).await.unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let evidence = Arc::new(
+        EvidenceRuntime::open(temp.path().join("evidence.log"), peer_id_of(&identity)).unwrap(),
+    );
+    let router = Router::new(
+        None,
+        registry,
+        Arc::new(PolicyEngine::new_for_tests(
+            PolicyConfig::default(),
+            PolicyState::default(),
+        )),
+        identity,
+        primary,
+    )
+    .with_evidence_runtime(evidence)
+    .with_public_config(NodeConfigStore::in_memory(NodeConfig {
+        public_consume_enabled: true,
+        ..Default::default()
+    }))
+    .with_public_transport(controller.clone());
+    let route = |turn: Option<&'static str>, continues: bool| {
+        let router = &router;
+        async move {
+            let decision = router.route_public_turn("shared", turn, continues).await.0;
+            match decision.via {
+                RouteVia::PublicPool { peer_id } => Some(peer_id),
+                RouteVia::Refused { .. } => None,
+                via => panic!("not a public route: {via:?}"),
+            }
+        }
+    };
+
+    let pick = |turn: Option<&'static str>| route(turn, false);
+
+    let first = pick(Some("turn-1")).await.unwrap();
+    // The first provider gets busy, so other requests now prefer the second.
+    router.in_flight_by_peer.lock().unwrap().insert(first, 3);
+    let other = pick(None).await.unwrap();
+    assert_ne!(other, first);
+    assert_eq!(pick(Some("turn-1")).await, Some(first));
+    assert_eq!(pick(Some("turn-2")).await, Some(other));
+
+    // Two first requests at once: the later one gets the earlier one's provider.
+    assert_eq!(router.bind_public_turn("turn-1", other), Some(first));
+    assert_eq!(router.public_turn_provider("turn-1"), Some(first));
+
+    // A turn whose provider is gone is refused, never sent to the other one.
+    let gone = PeerId::random();
+    assert_eq!(router.bind_public_turn("turn-3", gone), Some(gone));
+    assert_eq!(pick(Some("turn-3")).await, None);
+    assert_eq!(pick(None).await, Some(other));
+
+    // So is the next request of a turn that nothing here remembers.
+    assert_eq!(route(Some("turn-1"), true).await, Some(first));
+    assert_eq!(route(Some("turn-4"), true).await, None);
+    assert_eq!(router.public_turn_provider("turn-4"), None);
+
+    // Memory stays bounded, but never by forgetting a live turn: when it is
+    // full a new turn is refused, and those under way keep their provider.
+    for i in 0..MAX_TRACKED_PUBLIC_TURNS {
+        router.bind_public_turn(&format!("filler-{i}"), other);
+    }
+    assert_eq!(
+        router.public_turns.lock().unwrap().len(),
+        MAX_TRACKED_PUBLIC_TURNS
+    );
+    assert_eq!(pick(Some("turn-5")).await, None);
+    assert_eq!(route(Some("turn-1"), true).await, Some(first));
+    assert_eq!(pick(None).await, Some(other));
+
+    // Expired turns make room.
+    if let Some(expired) =
+        std::time::Instant::now().checked_sub(PUBLIC_TURN_TTL + Duration::from_secs(1))
+    {
+        let filler = router
+            .public_turns
+            .lock()
+            .unwrap()
+            .get_mut("filler-0")
+            .map(|entry| {
+                entry.1 = expired;
+            });
+        assert!(filler.is_some());
+        assert_eq!(pick(Some("turn-5")).await, Some(other));
+    }
+    controller.shutdown().await;
+}
+
 fn sample_caps(model_id: &str, cid_byte: u8) -> ModelCapabilities {
     ModelCapabilities::now(
         model_id,

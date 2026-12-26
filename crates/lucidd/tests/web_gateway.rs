@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     net::SocketAddr,
     pin::Pin,
     sync::{
@@ -33,6 +33,8 @@ use tower::ServiceExt;
 #[derive(Default)]
 struct MockBackend {
     requests: Mutex<Vec<GatewayRequest>>,
+    /// Scripted answers, used in order before the default one.
+    replies: Mutex<VecDeque<&'static str>>,
     pending: bool,
     fail: bool,
     stream_error: bool,
@@ -86,6 +88,17 @@ impl GatewayBackend for MockBackend {
         }
         if self.pending {
             return Ok(Box::pin(PendingStream(self.dropped.clone())));
+        }
+        if let Some(reply) = self.replies.lock().unwrap().pop_front() {
+            return Ok(Box::pin(stream::iter([
+                Ok(GatewayEvent::Status {
+                    phase: "loading",
+                    position: None,
+                    depth: None,
+                }),
+                Ok(GatewayEvent::Token(reply.into())),
+                Ok(GatewayEvent::Finished(Verification::ReceiptVerified)),
+            ])));
         }
         let terminal = if self.stream_error {
             Err(GatewayError)
@@ -608,6 +621,7 @@ async fn loopback_fixture(
         }))
         .route("/v1/chat/completions", post(move |headers: axum::http::HeaderMap, Json(payload): Json<Value>| async move {
             assert_eq!(headers["x-lucid-public-only"], "true");
+            assert!(!headers.contains_key("x-lucid-public-turn"));
             assert_eq!(payload["store"], false);
             assert_eq!(payload["max_tokens"], 2048);
             if fail {
@@ -963,6 +977,8 @@ async fn web_gateway_html_contains_cluster_verified_and_web_toggle_without_inner
     let response = router.oneshot(request("/", IP, None, None)).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let html = body(response).await;
+    // Shared words are not proof, so the page may warn but never claim a match.
+    assert!(!html.contains("provEvidenceMatched"));
     assert!(html.contains("Cluster Verified"));
     assert!(html.contains("Get LUCID"));
     assert!(html.contains("#e00000"));
@@ -989,6 +1005,10 @@ async fn web_gateway_html_contains_cluster_verified_and_web_toggle_without_inner
     assert!(html.contains("AUTO_MODEL"));
     assert!(!html.contains("model: AUTO_MODEL"));
     assert!(html.contains("model: \"auto\", messages: auditMessages"));
+    // Verify names what a follow-up was about, for live and restored replies.
+    assert!(html.contains("standaloneQuestionField(event.standalone_question)"));
+    assert!(html.contains("standaloneQuestionField(item.standaloneQuestion)"));
+    assert!(html.contains("chatPayload.standalone_question = ctx.standaloneQuestion"));
     assert!(html.contains("id=\"export-chat\""));
     assert!(html.contains("exportChatMarkdown"));
     assert!(html.contains("queuedStatus"));
@@ -1565,9 +1585,18 @@ async fn loopback_routed_fixture(
             "/v1/chat/completions",
             post({
                 let (modes, hits) = (modes.clone(), hits.clone());
-                move |Json(payload): Json<Value>| async move {
+                move |headers: axum::http::HeaderMap, Json(payload): Json<Value>| async move {
                     let model = payload["model"].as_str().unwrap_or_default().to_owned();
-                    hits.lock().unwrap().push(model.clone());
+                    hits.lock()
+                        .unwrap()
+                        .push(match headers.get("x-lucid-public-turn") {
+                            Some(turn) => {
+                                let next = headers.contains_key("x-lucid-public-turn-continues");
+                                let next = if next { " continues" } else { "" };
+                                format!("{model} {}{next}", turn.to_str().unwrap())
+                            }
+                            None => model.clone(),
+                        });
                     let mode = modes
                         .get(model.as_str())
                         .copied()
@@ -1605,6 +1634,46 @@ async fn loopback_routed_fixture(
     });
     let state = WebGatewayState::new(Arc::new(backend), WebGatewayConfig::default()).unwrap();
     (build_web_gateway_router(state.clone()), state, hits, server)
+}
+
+#[tokio::test]
+async fn web_gateway_both_requests_of_a_follow_up_carry_one_turn_id() {
+    let (_, state, hits, server) =
+        loopback_routed_fixture(&[("public-model", Upstream::Serve)]).await;
+    let grounder = StubWebGrounder::new(Err(GatewayError));
+    let router = build_web_gateway_router(state.with_web_grounder(Arc::new(grounder)));
+    let ask = json!({
+        "model": "public-model",
+        "web_search": true,
+        "messages": [
+            {"role": "user", "content": "Boompala"},
+            {"role": "assistant", "content": "A song by Le Sserafim."},
+            {"role": "user", "content": "Who are the members?"},
+        ],
+    });
+    for _ in 0..2 {
+        let raw = body(post(&router, IP, ask.clone()).await).await;
+        assert!(raw.contains("\"done\":true"), "raw={raw}");
+    }
+    let hits = hits.lock().unwrap().clone();
+    assert_eq!(hits.len(), 4, "hits={hits:?}");
+    assert_eq!(hits[0].len(), "public-model ".len() + 32);
+    // The second one says that a provider has already seen the turn.
+    assert_eq!(hits[1], format!("{} continues", hits[0]));
+    assert_eq!(hits[3], format!("{} continues", hits[2]));
+    assert_ne!(hits[0], hits[2]);
+    server.abort();
+
+    // No provider took the first request, so the second may still find one.
+    let (_, state, hits, server) =
+        loopback_routed_fixture(&[("public-model", Upstream::Status(503))]).await;
+    let grounder = StubWebGrounder::new(Err(GatewayError));
+    let router = build_web_gateway_router(state.with_web_grounder(Arc::new(grounder)));
+    post(&router, IP, ask).await;
+    let hits = hits.lock().unwrap().clone();
+    assert_eq!(hits.len(), 2, "hits={hits:?}");
+    assert_eq!(hits[0], hits[1]);
+    server.abort();
 }
 
 #[tokio::test]
@@ -2608,6 +2677,336 @@ async fn web_gateway_search_query_is_bounded_sanitized_and_gated_by_web_search()
     assert_eq!(resp.status(), StatusCode::OK);
     body(resp).await;
     assert_eq!(seen().len(), before);
+}
+
+#[tokio::test]
+async fn web_gateway_follow_up_searches_name_the_subject_or_fall_back() {
+    let grounder = Arc::new(StubWebGrounder::new(Ok(WebGrounding {
+        sources: vec![WebSource {
+            title: "Le Sserafim".into(),
+            url: "https://en.wikipedia.org/wiki/Le_Sserafim".into(),
+            host: "en.wikipedia.org".into(),
+            kind: "search".into(),
+        }],
+        context_text: "Le Sserafim is a South Korean girl group with five members.".into(),
+        notice: None,
+        provider_label: Some("Brave".into()),
+    })));
+    let mock = Arc::new(MockBackend::default());
+    let gateway = |backend: Arc<dyn GatewayBackend>| {
+        let state = WebGatewayState::new(backend, WebGatewayConfig::default())
+            .unwrap()
+            .with_web_grounder(grounder.clone());
+        build_web_gateway_router(state)
+    };
+    let router = gateway(mock.clone());
+    let ask = |model: &str| {
+        json!({
+            "model": model,
+            "web_search": true,
+            "messages": [
+                {"role": "user", "content": "Boompala"},
+                {"role": "assistant", "content": "A song by the K-pop group Le Sserafim."},
+                {"role": "user", "content": "Who are the band members?"},
+            ],
+        })
+    };
+    let last_search = || {
+        grounder
+            .seen_prompts
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .unwrap()
+    };
+
+    // 1. The answering model names the subject, and the page shows that search.
+    mock.replies
+        .lock()
+        .unwrap()
+        .push_back("Le Sserafim members");
+    let raw = body(post(&router, &client_ip(0), ask("public-model")).await).await;
+    assert_eq!(last_search(), "Le Sserafim members");
+    assert!(
+        raw.contains("\"web_queries\":[\"Le Sserafim members\"]"),
+        "raw={raw}"
+    );
+    let done = frames(&raw).pop().unwrap();
+    assert_eq!(done["standalone_question"], "Le Sserafim members");
+    {
+        let requests = mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].model, requests[1].model);
+        assert_eq!(requests[0].turn, requests[1].turn);
+        assert!(requests[0].max_tokens < 100);
+        assert_eq!(requests[0].messages.len(), 2);
+        assert!(requests[0].messages[1].content.contains("K-pop group"));
+        assert!(requests[1]
+            .messages
+            .last()
+            .unwrap()
+            .content
+            .starts_with("Who are the band members?\n\n<live_web_results"));
+    }
+
+    // 2. An unrelated query is not searched; the message is used as typed.
+    mock.replies
+        .lock()
+        .unwrap()
+        .push_back("cheap flights to Paris");
+    body(post(&router, &client_ip(1), ask("public-model")).await).await;
+    assert_eq!(last_search(), "Who are the band members?");
+
+    // 3. Verify checks the reply against the question's real subject.
+    mock.requests.lock().unwrap().clear();
+    mock.replies
+        .lock()
+        .unwrap()
+        .push_back("Le Sserafim members");
+    let mut verify = ask("public-model");
+    verify["verify_claims"] = json!(true);
+    verify["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "assistant", "content": "Robbie Robertson and Levon Helm."}));
+    let searches = grounder.seen_prompts.lock().unwrap().len();
+    body(post(&router, &client_ip(2), verify).await).await;
+    {
+        let searched = grounder.seen_prompts.lock().unwrap()[searches..].to_vec();
+        assert_eq!(searched.len(), 2, "searched={searched:?}");
+        assert_eq!(searched[0], "Le Sserafim members");
+        assert!(searched[1].contains("sserafim") && searched[1].contains("Robertson"));
+    }
+    assert!(mock.requests.lock().unwrap()[1].messages[1]
+        .content
+        .contains("that question meant:\nLe Sserafim members"));
+
+    // The page sends only the question and the reply, with the standalone
+    // question it got back: no second request, and no other chat text.
+    mock.requests.lock().unwrap().clear();
+    let searches = grounder.seen_prompts.lock().unwrap().len();
+    let verify_pair = |standalone: &str| {
+        json!({
+            "model": "public-model",
+            "web_search": true,
+            "verify_claims": true,
+            "standalone_question": standalone,
+            "messages": [
+                {"role": "user", "content": "Who are the band members?"},
+                {"role": "assistant", "content": "Robbie Robertson and Levon Helm."},
+            ],
+        })
+    };
+    let pair = verify_pair("  Le Sserafim\n members ");
+    body(post(&router, &client_ip(7), pair).await).await;
+    assert_eq!(
+        grounder.seen_prompts.lock().unwrap()[searches],
+        "Le Sserafim members"
+    );
+    {
+        let requests = mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let audit = &requests[0].messages[1].content;
+        assert!(audit.contains("Who are the band members?"));
+        assert!(audit.contains("that question meant:\nLe Sserafim members"));
+        assert!(!audit.contains("K-pop group"));
+    }
+    let long = post(&router, &client_ip(8), verify_pair(&"x".repeat(2_000))).await;
+    assert_eq!(long.status(), StatusCode::BAD_REQUEST);
+    // Only Verify reads it.
+    let mut unverified = verify_pair("cheap flights to Paris");
+    unverified["verify_claims"] = json!(false);
+    unverified["messages"].as_array_mut().unwrap().pop();
+    body(post(&router, &client_ip(9), unverified).await).await;
+    assert_eq!(last_search(), "Who are the band members?");
+
+    // A `search_query` that Verify ignores does not stop the question from
+    // being named; one that is really searched does.
+    for (verify_claims, requests) in [(true, 2), (false, 1)] {
+        mock.requests.lock().unwrap().clear();
+        let mut request = ask("public-model");
+        request["search_query"] = json!("Le Sserafim lineup");
+        if verify_claims {
+            request["verify_claims"] = json!(true);
+            request["messages"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"role": "assistant", "content": "Robbie Robertson."}));
+        }
+        body(post(&router, &client_ip(5), request).await).await;
+        assert_eq!(mock.requests.lock().unwrap().len(), requests);
+    }
+
+    // Instructions do not use up the room for the conversation.
+    mock.requests.lock().unwrap().clear();
+    let mut instructed = ask("public-model");
+    let messages = instructed["messages"].as_array_mut().unwrap();
+    for _ in 0..6 {
+        messages.insert(2, json!({"role": "system", "content": "Be brief."}));
+    }
+    body(post(&router, &client_ip(6), instructed).await).await;
+    assert!(mock.requests.lock().unwrap()[0].messages[1]
+        .content
+        .contains("K-pop group"));
+
+    // 4. A first message stands alone: one request, searched as typed.
+    mock.requests.lock().unwrap().clear();
+    let mut first = ask("public-model");
+    first["messages"] = json!([{"role": "user", "content": "Who are Le Sserafim?"}]);
+    body(post(&router, &client_ip(3), first).await).await;
+    assert_eq!(last_search(), "Who are Le Sserafim?");
+    assert_eq!(mock.requests.lock().unwrap().len(), 1);
+
+    // 5. No second model sees the chat, even when the first one is busy.
+    let busy = RoutedBackend::new(&[
+        ("model-a", Route::QueuedSlow),
+        ("model-b", Route::QueuedSlow),
+    ]);
+    let raw = body(post(&gateway(busy.clone()), &client_ip(4), ask("auto")).await).await;
+    assert!(raw.contains("\"done\":true"), "raw={raw}");
+    assert_eq!(last_search(), "Who are the band members?");
+    let dispatched = busy.dispatched();
+    assert_eq!(dispatched.len(), 2);
+    assert_eq!(dispatched[0], dispatched[1]);
+}
+
+#[tokio::test]
+async fn web_gateway_new_questions_send_no_earlier_detail_to_the_search_provider() {
+    // Nothing found fits any question here, so every allowed retry is made.
+    let grounder = Arc::new(StubWebGrounder::new(Ok(WebGrounding {
+        sources: vec![WebSource {
+            title: "Gardening tips".into(),
+            url: "https://example.org/garden".into(),
+            host: "example.org".into(),
+            kind: "search".into(),
+        }],
+        context_text: "Water the roses.".into(),
+        notice: None,
+        provider_label: Some("Brave".into()),
+    })));
+    let mock = Arc::new(MockBackend::default());
+    let state = WebGatewayState::new(mock.clone(), WebGatewayConfig::default())
+        .unwrap()
+        .with_web_grounder(grounder.clone());
+    let router = build_web_gateway_router(state);
+    let mut client = 0;
+    let mut searched = async |earlier: &[&str], latest: &str, rewrite, search_query| {
+        mock.replies.lock().unwrap().clear();
+        mock.replies.lock().unwrap().extend(rewrite);
+        grounder.seen_prompts.lock().unwrap().clear();
+        let mut messages: Vec<_> = ["user", "assistant"]
+            .into_iter()
+            .cycle()
+            .zip(earlier)
+            .map(|(role, content)| json!({"role": role, "content": content}))
+            .collect();
+        messages.push(json!({"role": "user", "content": latest}));
+        let mut ask = json!({
+            "model": "public-model",
+            "web_search": true,
+            "messages": messages,
+        });
+        if let Some(query) = search_query {
+            ask["search_query"] = json!(query);
+        }
+        client += 1;
+        let raw = body(post(&router, &client_ip(client), ask).await).await;
+        assert!(raw.contains("\"done\":true"), "raw={raw}");
+        grounder.seen_prompts.lock().unwrap().clone()
+    };
+    let orchid = [
+        "Tell me about Project Orchid",
+        "Project Orchid moves the Austin office. Dana Reyes leads it.",
+    ];
+    let booking = ["My Tokyo booking code is TOKYO713", "Noted."];
+    let tokyo = "What is the population of Tokyo?";
+
+    // Whatever the model would add from earlier, the question goes out as typed.
+    for rewrite in [
+        "Project Orchid Dana Reyes Tokyo population",
+        "Project Orchid population",
+        "Tokyo population Dana",
+    ] {
+        assert_eq!(searched(&orchid, tokyo, Some(rewrite), None).await, [tokyo]);
+    }
+    let code = Some("Tokyo population TOKYO713");
+    assert_eq!(searched(&booking, tokyo, code, None).await, [tokyo]);
+    // An earlier message that shares a word is no retry, nor when the page wrote
+    // the search.
+    assert_eq!(searched(&booking, tokyo, None, None).await, [tokyo]);
+    assert_eq!(
+        searched(&booking, tokyo, None, Some("Tokyo residents")).await,
+        ["Tokyo residents", tokyo]
+    );
+    // "Retry" or "verify" as a topic does not ask for the earlier question.
+    for topic in [
+        "What is a retry policy?",
+        "What is the AWS retry policy?",
+        "Retry: what is the population of Peru?",
+        "How to verify email?",
+        "How do I verify that a PDF is signed?",
+        "Check this Tokyo hotel price",
+        "Verify that Peru has a king",
+        "verify 東京の人口",
+    ] {
+        assert_eq!(searched(&booking, topic, None, None).await, [topic]);
+        assert_eq!(
+            searched(&booking, topic, None, Some("backoff rules")).await[0],
+            "backoff rules",
+            "{topic}"
+        );
+        let asked = searched(&booking, topic, None, Some("backoff rules")).await;
+        assert!(asked[1..].iter().all(|q| q == topic), "{asked:?}");
+    }
+
+    // A check of something older is about that, not about what came in between.
+    let verify = "Can you verify the population of Peru?";
+    let peru = ["What is the population of Peru?", "About 34 million."];
+    let between = [peru, booking].concat();
+    assert_eq!(searched(&between, verify, None, None).await, [verify]);
+    assert_eq!(
+        searched(&between, verify, None, Some("Peru population")).await,
+        ["Peru population", verify]
+    );
+    assert_eq!(searched(&peru, verify, None, None).await[0], peru[0]);
+
+    // A follow-up borrows its subject, but not everything around it.
+    assert_eq!(
+        searched(
+            &orchid,
+            "Who leads it?",
+            Some("Project Orchid leader"),
+            None
+        )
+        .await,
+        ["Project Orchid leader"]
+    );
+    assert_eq!(
+        searched(
+            &orchid,
+            "Who leads it?",
+            Some("Dana Reyes leads Project Orchid Austin"),
+            None
+        )
+        .await,
+        ["Who leads it?"]
+    );
+    // Asking for the earlier question again still searches it.
+    let earlier = "What is the capital of Peru?";
+    let peru = [earlier, "Lima."];
+    for again in [
+        "Search again",
+        "No, try again.",
+        "Check that please",
+        "Are you sure about Lima?",
+    ] {
+        assert_eq!(
+            searched(&peru, again, None, None).await[0],
+            earlier,
+            "{again}"
+        );
+    }
 }
 
 #[tokio::test]

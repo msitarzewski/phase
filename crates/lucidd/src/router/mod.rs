@@ -490,6 +490,8 @@ struct PeerPerfSample {
 }
 
 const MAX_TRACKED_PEER_PERF: usize = 512;
+const MAX_TRACKED_PUBLIC_TURNS: usize = 4096;
+const PUBLIC_TURN_TTL: Duration = Duration::from_secs(10 * 60);
 const PEER_PERF_TTL: Duration = Duration::from_secs(15 * 60);
 
 /// Aggregate, PII-free public community pool telemetry (no PeerIds or IPs).
@@ -601,6 +603,10 @@ pub struct Router {
     in_flight_by_peer: Arc<std::sync::Mutex<std::collections::HashMap<PeerId, usize>>>,
     /// Passive client-observed TTFT & tok/s EWMA per `(PeerId, ModelCid)`.
     peer_perf: Arc<std::sync::Mutex<std::collections::HashMap<(PeerId, ModelCid), PeerPerfSample>>>,
+    /// Public Pool provider that took each web chat turn, by the gateway's
+    /// random turn ID.
+    public_turns:
+        Arc<std::sync::Mutex<std::collections::HashMap<String, (PeerId, std::time::Instant)>>>,
     /// Execution slots shared with the inbound relay handlers. `None` keeps
     /// direct, unqueued local dispatch (library embedders, unit tests).
     slot_queue: Option<Arc<SlotQueue>>,
@@ -748,6 +754,7 @@ impl Router {
             redundant_gate: Arc::new(Semaphore::new(1)),
             in_flight_by_peer: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             peer_perf: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            public_turns: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             slot_queue: None,
             cluster_quorum: None,
             canary_qualifier: None,
@@ -902,10 +909,55 @@ impl Router {
         }
     }
 
+    fn public_turn_provider(&self, turn: &str) -> Option<PeerId> {
+        let turns = self
+            .public_turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        turns
+            .get(turn)
+            .filter(|(_, at)| at.elapsed() <= PUBLIC_TURN_TTL)
+            .map(|(peer_id, _)| *peer_id)
+    }
+
+    /// The provider that takes `turn`: `peer_id`, unless another request of the
+    /// turn was first. `None` when too many turns are live to remember one more;
+    /// a live turn is never forgotten, or its next request could reach a second
+    /// stranger.
+    fn bind_public_turn(&self, turn: &str, peer_id: PeerId) -> Option<PeerId> {
+        let mut turns = self
+            .public_turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        turns.retain(|_, (_, at)| at.elapsed() <= PUBLIC_TURN_TTL);
+        if let Some((bound, _)) = turns.get(turn) {
+            return Some(*bound);
+        }
+        if turns.len() >= MAX_TRACKED_PUBLIC_TURNS {
+            return None;
+        }
+        turns.insert(turn.to_owned(), (peer_id, std::time::Instant::now()));
+        Some(peer_id)
+    }
+
     /// Route strictly to an eligible, routable Public Pool provider for
     /// `model_id`, never falling back to local or Trusted Circle capacity
     /// and never populating multi-stranger failover chains.
     pub async fn route_public_only(&self, model_id: &str) -> (RouteDecision, Option<ModelCid>) {
+        self.route_public_turn(model_id, None, false).await
+    }
+
+    /// [`Self::route_public_only`] for one of several requests that belong to
+    /// the same chat turn. All of them go to the provider that took the first
+    /// one, or are refused once it is gone: a turn never reaches two strangers.
+    /// `continues` says that a provider has already seen the turn, so it is also
+    /// refused when nothing here remembers which one (after a restart, say).
+    pub async fn route_public_turn(
+        &self,
+        model_id: &str,
+        turn: Option<&str>,
+        continues: bool,
+    ) -> (RouteDecision, Option<ModelCid>) {
         if !self.public_consuming() {
             return (
                 RouteDecision {
@@ -940,9 +992,20 @@ impl Router {
             .registry
             .find_public_pool_peers_by_model_id(&remote_alias)
             .await;
-        let candidates = self.eligible_public_candidates(offers, &authorized_issuers);
+        let mut candidates = self.eligible_public_candidates(offers, &authorized_issuers);
+        let provider = turn.and_then(|turn| self.public_turn_provider(turn));
+        if provider.is_some() || continues {
+            candidates.retain(|(peer_id, _)| Some(*peer_id) == provider);
+        }
         let (peers, ranking_explanation) = self.rank_remote_candidates(candidates).await;
-        if let Some((peer_id, caps)) = peers.into_iter().next() {
+        let chosen = match (turn, peers.first()) {
+            (Some(turn), Some((first, _))) => self.bind_public_turn(turn, *first),
+            (_, first) => first.map(|(peer_id, _)| *peer_id),
+        };
+        if let Some((peer_id, caps)) = peers
+            .into_iter()
+            .find(|(peer_id, _)| Some(*peer_id) == chosen)
+        {
             return (
                 RouteDecision {
                     local_only: false,
