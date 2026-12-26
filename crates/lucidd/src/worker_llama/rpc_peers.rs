@@ -54,21 +54,25 @@ use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use phase_net::{
-    Discovery, PeerId, ShardRpcOpen, ShardRpcSessionEnd, ShardRpcTrafficCounters,
+    BlobStreamFrame, BlobStreamFrameKind, BlobStreamRequest, BlobTransferHandler, Discovery,
+    PeerId, ShardRpcOpen, ShardRpcSessionEnd, ShardRpcTrafficCounters,
     MAX_INBOUND_SHARD_RPC_SESSIONS_PER_PEER, SHARD_RPC_DEFAULT_IDLE_TIMEOUT_MS,
     SHARD_RPC_DEFAULT_SESSION_MS, SHARD_RPC_SCHEMA_VERSION,
 };
 use ring::rand::SecureRandom;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{oneshot, watch, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
+
+use crate::content::{blob_frame, send_rejection};
+use crate::shard_plan::SliceTensorEntry;
 
 use super::{
     validate_loopback_rpc_servers, validate_rpc_offload_flags, validate_tensor_split,
@@ -288,6 +292,231 @@ impl RpcTrafficTracker {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Slices a helper pulls straight from this coordinator
+// ---------------------------------------------------------------------------
+
+/// Marks a `/phase/blob/1.0.0` request for a byte range of a model that is
+/// being loaded across helpers. The range length follows as a little-endian
+/// `u64`; content requests carry no metadata at all.
+const SLICE_REQUEST_TAG: &[u8] = b"lucid-slice/1\0";
+/// How often a running transfer re-checks that its helper is still allowed.
+const SLICE_RECHECK_CHUNKS: u32 = 256;
+
+/// Request metadata asking for `len` bytes from the request's offset.
+pub(crate) fn slice_request_metadata(len: u64) -> Vec<u8> {
+    let mut metadata = SLICE_REQUEST_TAG.to_vec();
+    metadata.extend_from_slice(&len.to_le_bytes());
+    metadata
+}
+
+fn slice_request_len(metadata: &[u8]) -> Option<u64> {
+    let len = metadata.strip_prefix(SLICE_REQUEST_TAG)?;
+    Some(u64::from_le_bytes(len.try_into().ok()?)).filter(|len| *len > 0)
+}
+
+/// Group `tensors` by position into runs one range request can cover, each at
+/// most `max_bytes` long unless a single tensor is larger. Only tensors that
+/// touch share a run: a gap can hold a tensor of another layer.
+pub(crate) fn slice_spans(
+    mut tensors: Vec<SliceTensorEntry>,
+    max_bytes: u64,
+) -> Vec<Vec<SliceTensorEntry>> {
+    tensors.sort_by_key(|tensor| tensor.offset);
+    let mut spans: Vec<Vec<SliceTensorEntry>> = Vec::new();
+    for tensor in tensors {
+        let end = tensor.offset.saturating_add(tensor.size);
+        match spans.last_mut() {
+            Some(span)
+                if tensor.offset <= span_range(span).1 && end - span_range(span).0 <= max_bytes =>
+            {
+                span.push(tensor);
+            }
+            _ => spans.push(vec![tensor]),
+        }
+    }
+    spans
+}
+
+/// `[start, end)` in the model file of one [`slice_spans`] run.
+pub(crate) fn span_range(span: &[SliceTensorEntry]) -> (u64, u64) {
+    let start = span.first().map_or(0, |tensor| tensor.offset);
+    let end = span
+        .iter()
+        .map(|tensor| tensor.offset.saturating_add(tensor.size))
+        .max()
+        .unwrap_or(start);
+    (start, end)
+}
+
+struct SliceGrant {
+    peer: PeerId,
+    model: [u8; 32],
+    path: PathBuf,
+    ranges: Vec<(u64, u64)>,
+    allowed: Box<dyn Fn() -> bool + Send + Sync>,
+    sent: Option<Arc<AtomicU64>>,
+    /// Closes when the [`SliceShare`] is dropped.
+    live: watch::Receiver<()>,
+}
+
+impl SliceGrant {
+    fn is_live(&self) -> bool {
+        self.live.has_changed().is_ok() && (self.allowed)()
+    }
+}
+
+/// One helper's permission to pull its slices of one model. Dropping it ends
+/// the permission, including for a transfer that is under way.
+pub(crate) struct SliceShare {
+    _grant: Arc<SliceGrant>,
+    _live: watch::Sender<()>,
+}
+
+/// What this coordinator is sharing with its helpers right now.
+///
+/// A helper that is about to hold part of a model may read exactly the ranges
+/// of its assigned slices, only while the load is preparing. These are the
+/// bytes the RPC tunnel would otherwise push to it, so this does not depend on
+/// `serve_model_content`, which offers whole models to the circle.
+#[derive(Clone, Default)]
+struct SliceShares {
+    grants: Arc<std::sync::Mutex<Vec<Weak<SliceGrant>>>>,
+}
+
+impl SliceShares {
+    fn share(&self, grant: SliceGrant, live: watch::Sender<()>) -> SliceShare {
+        let grant = Arc::new(grant);
+        if let Ok(mut grants) = self.grants.lock() {
+            grants.retain(|other| other.strong_count() > 0);
+            grants.push(Arc::downgrade(&grant));
+        }
+        SliceShare {
+            _grant: grant,
+            _live: live,
+        }
+    }
+
+    fn find(&self, matches: impl Fn(&SliceGrant) -> bool) -> Option<Arc<SliceGrant>> {
+        let grants = self.grants.lock().ok()?;
+        grants
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|grant| grant.live.has_changed().is_ok() && matches(grant))
+    }
+
+    fn handler(&self) -> BlobTransferHandler {
+        let peers = self.clone();
+        let shares = self.clone();
+        BlobTransferHandler::new(
+            move |peer| peers.find(|grant| grant.peer == *peer).is_some(),
+            |_, request| slice_request_len(&request.metadata).is_some(),
+            Arc::new(move |peer, request, frames| {
+                let shares = shares.clone();
+                Box::pin(async move { shares.serve(peer, request, frames).await })
+            }),
+        )
+    }
+
+    async fn serve(
+        &self,
+        peer: PeerId,
+        request: BlobStreamRequest,
+        frames: mpsc::Sender<BlobStreamFrame>,
+    ) {
+        let model = request.content_id;
+        let start = request.offset;
+        let end = slice_request_len(&request.metadata).and_then(|len| start.checked_add(len));
+        let found = end.and_then(|end| {
+            let grant = self.find(|grant| {
+                grant.peer == peer
+                    && grant.model == model
+                    && grant
+                        .ranges
+                        .iter()
+                        .any(|(from, to)| *from <= start && end <= *to)
+            })?;
+            Some((grant, end))
+        });
+        let Some((grant, end)) = found else {
+            send_rejection(&frames, model, "content unavailable").await;
+            return;
+        };
+        if !grant.is_live() {
+            send_rejection(&frames, model, "content unavailable").await;
+            return;
+        }
+        let mut live = grant.live.clone();
+        tokio::select! {
+            biased;
+            // Ending without `Eof` tells the helper the transfer was cut short.
+            _ = live.changed() => {}
+            () = Self::send(&grant, start, end, &frames) => {}
+        }
+    }
+
+    async fn send(
+        grant: &SliceGrant,
+        start: u64,
+        end: u64,
+        frames: &mpsc::Sender<BlobStreamFrame>,
+    ) {
+        let model = grant.model;
+        let opened = async {
+            let mut file = tokio::fs::File::open(&grant.path).await?;
+            let metadata = file.metadata().await?;
+            if !metadata.is_file() || metadata.len() < end {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+            }
+            file.seek(std::io::SeekFrom::Start(start)).await?;
+            Ok(file)
+        };
+        let mut file = match opened.await {
+            Ok(file) => file,
+            Err(error) => {
+                tracing::warn!(peer = %grant.peer, %error, "could not read the model file to share its slices");
+                send_rejection(frames, model, "stored content is unavailable").await;
+                return;
+            }
+        };
+        let accepted = BlobStreamFrameKind::Accepted {
+            total_size: end,
+            offset: start,
+        };
+        if frames.send(blob_frame(model, accepted)).await.is_err() {
+            return;
+        }
+        let mut offset = start;
+        let mut chunks = 0_u32;
+        let mut buffer = vec![0_u8; phase_net::BLOB_STREAM_MAX_CHUNK_BYTES];
+        while offset < end {
+            chunks = chunks.wrapping_add(1);
+            if chunks.is_multiple_of(SLICE_RECHECK_CHUNKS) && !grant.is_live() {
+                return;
+            }
+            let want = (end - offset).min(buffer.len() as u64) as usize;
+            let read = match file.read(&mut buffer[..want]).await {
+                Ok(0) | Err(_) => return,
+                Ok(read) => read,
+            };
+            let chunk = BlobStreamFrameKind::Chunk {
+                offset,
+                bytes: buffer[..read].to_vec(),
+            };
+            if frames.send(blob_frame(model, chunk)).await.is_err() {
+                return;
+            }
+            offset += read as u64;
+            if let Some(sent) = &grant.sent {
+                sent.fetch_add(read as u64, Ordering::Relaxed);
+            }
+        }
+        let _ = frames
+            .send(blob_frame(model, BlobStreamFrameKind::Eof { offset }))
+            .await;
+    }
+}
+
 struct ActiveTunnelGuard(Arc<AtomicUsize>);
 
 impl ActiveTunnelGuard {
@@ -312,6 +541,7 @@ pub struct RpcPeerOffload {
     tunnel: RpcPeerTunnelConfig,
     traffic: Arc<RpcTrafficTracker>,
     enrollment: Arc<dyn Fn(&PeerId) -> bool + Send + Sync>,
+    slice_shares: SliceShares,
 }
 
 impl RpcPeerOffload {
@@ -349,7 +579,45 @@ impl RpcPeerOffload {
             tunnel,
             traffic,
             enrollment: Arc::new(|_| true),
+            slice_shares: SliceShares::default(),
         })
+    }
+
+    /// Let helpers pull their slices from this node while a model that spans
+    /// them loads. Without this they fall back to the RPC tunnel, which sends
+    /// one helper at a time and keeps nothing for the next load.
+    pub fn serve_slices(&self) -> anyhow::Result<()> {
+        self.discovery
+            .set_blob_transfer_handler(Some(self.slice_shares.handler()))
+    }
+
+    /// Allow `peer` to read `tensors` of `model` from `path` until the
+    /// returned share is dropped or `allowed` turns false.
+    pub(crate) fn share_slices(
+        &self,
+        peer: PeerId,
+        model: [u8; 32],
+        path: PathBuf,
+        tensors: &[SliceTensorEntry],
+        allowed: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> SliceShare {
+        let (sender, live) = watch::channel(());
+        let grant = SliceGrant {
+            peer,
+            model,
+            path,
+            ranges: slice_spans(tensors.to_vec(), u64::MAX)
+                .iter()
+                .map(|span| span_range(span))
+                .collect(),
+            allowed: Box::new(allowed),
+            sent: self
+                .traffic
+                .slot_for(peer)
+                .map(|slot| slot.counters.bytes_to_remote),
+            live,
+        };
+        self.slice_shares.share(grant, sender)
     }
 
     /// Apply live coordinator-side enrollment per individual RPC peer.
@@ -566,7 +834,20 @@ impl RpcPeerProxySet {
     /// spawn generation. Unlike [`Self::unattached_peers`], this never names
     /// a helper `llama-server` simply had not dialled yet when another one
     /// failed.
+    ///
+    /// Peers that refused because another coordinator is using them are left
+    /// out: see [`Self::in_use_peers`].
     pub(crate) fn attach_failed_peers(&self) -> Vec<PeerId> {
+        self.failed_peers(false)
+    }
+
+    /// Peers, in order, that refused a tunnel of the current spawn generation
+    /// because another coordinator is using them. Nothing is wrong with them.
+    pub(crate) fn in_use_peers(&self) -> Vec<PeerId> {
+        self.failed_peers(true)
+    }
+
+    fn failed_peers(&self, in_use: bool) -> Vec<PeerId> {
         let generation = self.spawn_generation.load(Ordering::SeqCst);
         let failed = self
             .failed_attaches
@@ -575,7 +856,7 @@ impl RpcPeerProxySet {
         self.proxies
             .iter()
             .map(|proxy| proxy.peer)
-            .filter(|peer| failed.contains(&(generation, *peer)))
+            .filter(|peer| failed.contains(&(generation, *peer, in_use)))
             .collect()
     }
 
@@ -701,8 +982,13 @@ impl Drop for RpcPeerProxy {
     }
 }
 
-/// Which peer's tunnel failed to attach in which spawn generation.
-type FailedAttaches = Arc<std::sync::Mutex<Vec<(u64, PeerId)>>>;
+/// Which peer's tunnel failed to attach in which spawn generation, and whether
+/// the peer refused it because another coordinator is using it.
+type FailedAttaches = Arc<std::sync::Mutex<Vec<(u64, PeerId, bool)>>>;
+
+fn refused_as_in_use(error: &anyhow::Error) -> bool {
+    format!("{error:#}").contains(crate::shard_worker::SHARD_RPC_IN_USE)
+}
 
 #[derive(Clone)]
 struct ProxyContext {
@@ -888,6 +1174,11 @@ async fn serve_rpc_peer_connection(
                 );
                 (tunnel, true)
             }
+            Err(error) if refused_as_in_use(&error) => {
+                tracing::info!(%peer, "trusted-circle RPC helper is in use by another computer");
+                record_attach_outcome(context, generation, true);
+                return;
+            }
             Err(dedup_err) => {
                 tracing::debug!(
                     %peer,
@@ -898,7 +1189,7 @@ async fn serve_rpc_peer_connection(
                     Ok(tunnel) => (tunnel, false),
                     Err(error) => {
                         tracing::warn!(%peer, error = %format!("{error:#}"), "trusted-circle RPC tunnel was not established");
-                        record_attach_failure(context, generation);
+                        record_attach_outcome(context, generation, refused_as_in_use(&error));
                         return;
                     }
                 }
@@ -912,7 +1203,7 @@ async fn serve_rpc_peer_connection(
                 // `attach_failures` immediately so startup aborts before
                 // `llama-server` shifts `--tensor-split` onto surviving helpers.
                 tracing::warn!(%peer, error = %format!("{error:#}"), "trusted-circle RPC tunnel was not established");
-                record_attach_failure(context, generation);
+                record_attach_outcome(context, generation, refused_as_in_use(&error));
                 return;
             }
         }
@@ -1030,6 +1321,10 @@ async fn serve_rpc_peer_connection(
 }
 
 fn record_attach_failure(context: &ProxyContext, generation: u64) {
+    record_attach_outcome(context, generation, false);
+}
+
+fn record_attach_outcome(context: &ProxyContext, generation: u64, in_use: bool) {
     if context.spawn_generation.load(Ordering::SeqCst) == generation {
         // Named before the tick, so whoever the tick wakes can attribute it.
         {
@@ -1038,9 +1333,10 @@ fn record_attach_failure(context: &ProxyContext, generation: u64) {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             // Older generations can no longer be asked about.
-            failed.retain(|(recorded, _)| *recorded == generation);
-            if !failed.contains(&(generation, context.peer)) {
-                failed.push((generation, context.peer));
+            failed.retain(|(recorded, _, _)| *recorded == generation);
+            // The first reason stands; later dials fail for the same one.
+            if !failed.iter().any(|(_, peer, _)| *peer == context.peer) {
+                failed.push((generation, context.peer, in_use));
             }
         }
         context
@@ -1248,6 +1544,7 @@ where
             writer.write_all(&out_hdr).await?;
             writer.write_all(&set_hdr).await?;
             let mut remaining = expected_len;
+            let mut sha = Sha256::new();
             while remaining > 0 {
                 let to_read =
                     usize::try_from(remaining.min(copy_buf.len() as u64)).unwrap_or(copy_buf.len());
@@ -1258,8 +1555,18 @@ where
                         "hydrated slice file truncated during replay",
                     ));
                 }
-                writer.write_all(&copy_buf[..n]).await?;
+                sha.update(&copy_buf[..n]);
                 remaining -= n as u64;
+                // A file damaged on disk never completes a tensor. Without it,
+                // the next load fetches the slice again.
+                if remaining == 0 && sha.finalize_reset().as_slice() != digest {
+                    let _ = tokio::fs::remove_file(&cache_path).await;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("hydrated slice {digest_hex} is damaged on disk"),
+                    ));
+                }
+                writer.write_all(&copy_buf[..n]).await?;
             }
             writer.flush().await?;
             continue;
@@ -1797,6 +2104,89 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_helper_in_use_by_another_computer_refuses_at_once_and_is_not_blamed() {
+        let _gate = two_node_gate().await;
+        let coordinator_identity = NodeIdentity::generate();
+        let other_identity = NodeIdentity::generate();
+        let provider = discovery_for(&NodeIdentity::generate());
+        let coordinator = discovery_for(&coordinator_identity);
+        let other = discovery_for(&other_identity);
+        connect(&coordinator, &provider).await;
+        connect(&other, &provider).await;
+        let backend = EchoBackend::start().await;
+        let policy = policy_enrolling(&[&coordinator_identity, &other_identity]);
+        let workload = crate::shard_worker::RpcWorkloadGate::default();
+        provider
+            .set_shard_rpc_handler(Some(
+                crate::shard_worker::make_opt_in_inbound_shard_rpc_handler_with_gate(
+                    policy.clone(),
+                    cluster_config(true),
+                    backend.port,
+                    workload.clone(),
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+        let slices = tempfile::tempdir().unwrap();
+        provider
+            .set_shard_rpc_dedup_handler(Some(
+                crate::shard_worker::make_opt_in_inbound_shard_rpc_dedup_handler_with_gate(
+                    policy,
+                    cluster_config(true),
+                    backend.port,
+                    slices.path().join("slices"),
+                    workload.clone(),
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+        let peer = *provider.local_peer_id();
+        let bind = |discovery: Arc<Discovery>, hydrated: bool| async move {
+            // A helper with cached slices is reached over the dedup tunnel.
+            let hashes = HashMap::from([(peer, Arc::new(HashSet::from([[1_u8; 32]])))]);
+            RpcPeerOffload::new(discovery, vec![peer], RpcPeerTunnelConfig::default())
+                .unwrap()
+                .bind_subset_with_hydration(
+                    RpcClusterGate::new(|| true),
+                    &[peer],
+                    if hydrated { hashes } else { HashMap::new() },
+                )
+                .await
+                .unwrap()
+        };
+
+        // The other computer's model is loaded on the helper.
+        let theirs = bind(other, false).await;
+        let endpoint: SocketAddr = theirs.rpc_endpoints()[0].parse().unwrap();
+        let live = rpc_client(endpoint).await;
+
+        for hydrated in [false, true] {
+            let ours = bind(coordinator.clone(), hydrated).await;
+            let mut failures = ours.attach_failures();
+            let endpoint: SocketAddr = ours.rpc_endpoints()[0].parse().unwrap();
+            let mut client = TcpStream::connect(endpoint).await.unwrap();
+            client.write_all(&hello()).await.unwrap();
+            // Well before the deadline for a helper that never answers.
+            tokio::time::timeout(Duration::from_secs(3), failures.changed())
+                .await
+                .expect("refused without waiting")
+                .unwrap();
+            assert_eq!(ours.in_use_peers(), [peer]);
+            assert!(ours.attach_failed_peers().is_empty());
+        }
+
+        // Once their model is unloaded, this computer gets the helper.
+        drop(live);
+        drop(theirs);
+        let own = *coordinator.local_peer_id();
+        assert!(wait_until(Duration::from_secs(5), || !workload.in_use_by_other(&own)).await);
+        let ours = bind(coordinator, true).await;
+        let endpoint: SocketAddr = ours.rpc_endpoints()[0].parse().unwrap();
+        let _live = rpc_client(endpoint).await;
+        assert!(ours.in_use_peers().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn silent_helper_reports_attach_failure_at_the_response_deadline() {
         let _gate = two_node_gate().await;
         let pair = provider_and_coordinator(true).await;
@@ -1907,6 +2297,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ending_a_share_stops_every_transfer_that_uses_it() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut file, &vec![7_u8; 4 << 20]).unwrap();
+        let shares = SliceShares::default();
+        let peer = PeerId::random();
+        let (sender, live) = watch::channel(());
+        let share = shares.share(
+            SliceGrant {
+                peer,
+                model: [3; 32],
+                path: file.path().to_path_buf(),
+                ranges: vec![(0, 4 << 20)],
+                allowed: Box::new(|| true),
+                sent: None,
+                live,
+            },
+            sender,
+        );
+        // Two at once, as helpers pull, each stuck on a reader that stopped.
+        let mut transfers = Vec::new();
+        for _ in 0..2 {
+            let (frames, mut reader) = mpsc::channel(1);
+            let shares = shares.clone();
+            let request = BlobStreamRequest {
+                schema_version: phase_net::BLOB_STREAM_SCHEMA_VERSION,
+                content_id: [3; 32],
+                offset: 0,
+                deadline_unix_ms: u64::MAX,
+                idle_timeout_ms: 60_000,
+                metadata: slice_request_metadata(4 << 20),
+            };
+            let transfer = tokio::spawn(async move { shares.serve(peer, request, frames).await });
+            let first = reader.recv().await.unwrap().kind;
+            assert!(matches!(first, BlobStreamFrameKind::Accepted { .. }));
+            transfers.push((transfer, reader));
+        }
+        drop(share);
+        for (transfer, _reader) in transfers {
+            tokio::time::timeout(Duration::from_secs(5), transfer)
+                .await
+                .expect("the transfer ends with the share")
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn wire_dedup_round_trips_set_tensor_and_saves_bandwidth() {
         let cache_dir = tempfile::tempdir().unwrap();
         // 256 KiB tensor payload (well below ggml-rpc's 10 MiB threshold!)
@@ -1972,8 +2408,27 @@ mod tests {
             "helper replay must reconstruct the exact ggml-rpc stream byte-for-byte"
         );
 
-        // Removing the cached file must fail closed on replay.
-        std::fs::remove_file(cache_dir.path().join(&digest_hex)).unwrap();
+        // A slice damaged on disk, same length, never completes its tensor and
+        // is dropped, so the next load fetches it again.
+        let cached = cache_dir.path().join(&digest_hex);
+        let mut damaged = payload.clone();
+        damaged[1000] ^= 1;
+        std::fs::write(&cached, &damaged).unwrap();
+        let mut partial_replay = Vec::new();
+        let err = pump_dedup_tunnel_to_rpc_server(
+            std::io::Cursor::new(&wire),
+            &mut partial_replay,
+            cache_dir.path().to_path_buf(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            partial_replay.len() < hello().len() + GGML_RPC_FRAME_HEADER_BYTES + hit_total as usize
+        );
+        assert!(!cached.exists());
+
+        // A missing file must fail closed on replay.
         let mut failed_replay = Vec::new();
         let err = pump_dedup_tunnel_to_rpc_server(
             std::io::Cursor::new(&wire),

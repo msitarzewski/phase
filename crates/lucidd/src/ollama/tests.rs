@@ -377,6 +377,25 @@ fn terminal_error_and_missing_final_are_http_failures() {
 }
 
 #[test]
+fn chat_errors_say_whether_a_helper_is_in_use_or_did_not_connect() {
+    use crate::worker_llama::{HELPER_IN_USE_REFUSAL, HELPER_NOT_CONNECTED_REFUSAL};
+    let shown = |detail: &str| {
+        // The same load can fail here or on the computer that serves the chat.
+        let local = RouterError::Worker(WorkerError::Other(detail.to_string()));
+        let remote = RouterError::Relay(format!("worker error: {detail}"));
+        let message = public_dispatch_error(&local);
+        assert_eq!(message, public_dispatch_error(&remote));
+        message
+    };
+    assert!(shown(HELPER_IN_USE_REFUSAL).contains("in use by another computer"));
+    assert!(shown(HELPER_NOT_CONNECTED_REFUSAL).contains("did not attach in time"));
+    let older_node = RouterError::Relay(
+        "worker error: trusted-circle RPC layer offload did not attach every enrolled peer".into(),
+    );
+    assert!(public_dispatch_error(&older_node).contains("did not attach in time"));
+}
+
+#[test]
 fn model_api_keeps_peer_addresses_and_backend_paths_private() {
     let detail = "dial /ip4/203.0.113.17/tcp/4001/p2p/private-peer at /private/operator/model.gguf";
     let error = RouterError::Relay(detail.to_string());
@@ -3599,6 +3618,62 @@ async fn cluster_summary_query_skips_disk_model_scan_and_returns_immediately() {
 }
 
 #[tokio::test]
+async fn settings_that_could_not_be_saved_leave_the_running_plan_alone() {
+    use crate::cluster::quorum::{test_support::cluster, SpawnPlan};
+
+    let cid = crate::registry::ModelCid([42; 32]).to_hex();
+    // About 9 slices: 6 fit here, so the first helper in the order is used.
+    let cluster = cluster(&cid, 6, &[4, 4]);
+    let quorum = cluster.handle.clone();
+    let (app, temp) = test_app_with(
+        |_| None,
+        "llama.cpp",
+        None,
+        move |router| router.with_cluster_quorum(quorum),
+    )
+    .await;
+    let token = std::fs::read_to_string(temp.path().join("control.token")).unwrap();
+    cluster.poll().await;
+    cluster.poll().await;
+    let planned = || {
+        let SpawnPlan::Ready(plan) = cluster.handle.spawn_plan(&cid) else {
+            panic!("ready");
+        };
+        plan.helpers
+    };
+    let before = planned();
+    let other = *cluster
+        .helpers
+        .iter()
+        .find(|peer| !before.contains(peer))
+        .unwrap();
+    let save = || {
+        send_with_bearer(
+            &app,
+            Method::POST,
+            "/api/lucid/settings",
+            Some(token.as_str()),
+            Some(serde_json::json!({
+                "cluster_gpu_order": ["local", other.to_string()]
+            })),
+        )
+    };
+
+    // node.toml saves, policy.toml cannot: the change is taken back.
+    let policy_path = temp.path().join("policy.toml");
+    let _ = std::fs::remove_file(&policy_path);
+    std::fs::create_dir(&policy_path).unwrap();
+    assert_eq!(save().await.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(planned(), before);
+    cluster.poll().await;
+    assert_eq!(planned(), before);
+
+    std::fs::remove_dir(&policy_path).unwrap();
+    assert_eq!(save().await.status, StatusCode::OK);
+    assert_eq!(planned(), [other]);
+}
+
+#[tokio::test]
 async fn settings_and_pool_aware_models_expose_spread_mode_relayed_guard_and_fits_pool() {
     use crate::cluster::quorum::test_support::cluster;
 
@@ -3684,6 +3759,7 @@ async fn settings_and_pool_aware_models_expose_spread_mode_relayed_guard_and_fit
     // 3. POST /api/lucid/settings updates spread_mode & pause_on_relayed live (zero restart).
     cluster.transport.set_path(cluster.helpers[0], "relayed");
     cluster.poll().await;
+    let gpu_order = serde_json::json!([cluster.helpers[0].to_string(), "local"]);
     let updated = send_with_bearer(
         &app,
         Method::POST,
@@ -3692,6 +3768,7 @@ async fn settings_and_pool_aware_models_expose_spread_mode_relayed_guard_and_fit
         Some(serde_json::json!({
             "cluster_spread_mode": "spread",
             "cluster_pause_on_relayed": true,
+            "cluster_gpu_order": gpu_order,
         })),
     )
     .await;
@@ -3699,6 +3776,7 @@ async fn settings_and_pool_aware_models_expose_spread_mode_relayed_guard_and_fit
     let updated = updated.json();
     assert_eq!(updated["cluster_spread_mode"], "spread");
     assert_eq!(updated["cluster_pause_on_relayed"], true);
+    assert_eq!(updated["cluster_gpu_order"], gpu_order);
     assert_eq!(updated["restart_required"], false);
 
     // Both GET /api/lucid/status and GET /api/lucid/cluster expose the updated fields.
@@ -3713,6 +3791,7 @@ async fn settings_and_pool_aware_models_expose_spread_mode_relayed_guard_and_fit
         .json();
     assert_eq!(cluster_resp["cluster_spread_mode"], "spread");
     assert_eq!(cluster_resp["cluster_pause_on_relayed"], true);
+    assert_eq!(cluster_resp["cluster_gpu_order"], gpu_order);
 
     // Relayed helper is now marked "paused_relayed" in /api/lucid/models pool summary!
     let models_paused = send_with_bearer(&app, Method::GET, "/api/lucid/models", token, None)
@@ -6114,6 +6193,28 @@ async fn control_models_report_the_keep_warm_pin_per_model() {
     .await;
     let by_cid = send_with_bearer(&app, Method::GET, "/api/lucid/models", Some(&token), None).await;
     assert_eq!(pinned_flag(&by_cid.json()), true);
+}
+
+#[tokio::test]
+async fn a_null_thermal_limit_turns_it_off_and_an_omitted_one_changes_nothing() {
+    let (app, temp) = test_app_with_bind(|_| None, "llama.cpp", None, |router| router, true).await;
+    let token = std::fs::read_to_string(temp.path().join("control.token")).unwrap();
+    let limit_after = |body: serde_json::Value| {
+        let (app, token) = (app.clone(), token.clone());
+        async move {
+            let path = "/api/lucid/settings";
+            let saved = send_with_bearer(&app, Method::POST, path, Some(&token), Some(body)).await;
+            assert_eq!(saved.status, StatusCode::OK);
+            saved.json()["policy"]["thermal_limit_c"].clone()
+        }
+    };
+    let omitted = serde_json::json!({"auto_pause_on_battery": true});
+    let set = serde_json::json!({"thermal_limit_c": 82.5});
+    assert_eq!(limit_after(set).await, 82.5);
+    assert_eq!(limit_after(omitted.clone()).await, 82.5);
+    let off = serde_json::json!({"thermal_limit_c": null});
+    assert!(limit_after(off).await.is_null());
+    assert!(limit_after(omitted).await.is_null());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

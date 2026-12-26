@@ -1423,7 +1423,12 @@ mod shard_rpc_tunnel {
         );
         let coordinator_key = hex::encode(coordinator.peer_id_bytes());
         policy
-            .update_config(|config| config.authorized_submitters = vec![coordinator_key])
+            .update_config(|config| {
+                config.authorized_submitters = vec![coordinator_key];
+                // The test machine's own heat or battery must not pause it.
+                config.auto_pause_on_thermal_threshold_c = None;
+                config.auto_pause_on_battery = false;
+            })
             .unwrap();
         (policy, policy_dir)
     }
@@ -1781,7 +1786,7 @@ async fn rpc_peer_offload_refuses_a_load_whose_peer_device_never_attached() {
     let refused = run_to_final(&fx.worker, "lonely")
         .await
         .expect_err("an unattached peer device must refuse the load");
-    assert!(refused.contains("did not attach"), "{refused}");
+    assert!(refused.contains("did not connect"), "{refused}");
     assert!(
         !refused.contains(&provider.discovery.local_peer_id().to_string()),
         "callers must not learn circle membership: {refused}"
@@ -1856,7 +1861,7 @@ async fn rpc_peer_offload_aborts_cold_load_early_when_peer_tunnel_fails() {
         .unwrap()
         .expect_err("failed RPC tunnel must abort cold load");
     let elapsed = started.elapsed();
-    assert!(refused.contains("did not attach"), "{refused}");
+    assert!(refused.contains("did not connect"), "{refused}");
     assert!(
         elapsed < Duration::from_secs(8),
         "cold load must abort early instead of waiting for 15 s warmup (took {elapsed:?})"

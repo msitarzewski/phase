@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, onDestroy, untrack } from "svelte";
+  import { onMount, onDestroy, tick, untrack } from "svelte";
   import { listen } from "@tauri-apps/api/event";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
   import lucidLogo from "../src-tauri/icons/128x128@2x.png";
@@ -53,6 +53,7 @@
     type StarterModelItem,
     type StarterModelsStatus,
   } from "./lib/api";
+  import { helpersToSave, moveGpu, orderGpus, THIS_DEVICE } from "./lib/gpuOrder";
   import {
     connectionPathLabel,
     enrollmentLabel,
@@ -259,6 +260,14 @@
   let clusterSpreadMode = $state<ClusterSpreadMode>("local_first");
   let clusterPauseOnRelayed = $state<boolean>(true);
   let clusterExcludeLocal = $state<boolean>(false);
+  /** Saved GPU fill order; empty means automatic. */
+  let clusterGpuOrder = $state<string[]>([]);
+  /** Order shown while a row is being dragged. */
+  let gpuOrderPreview = $state<string[] | null>(null);
+  let draggedGpu = $state<string | null>(null);
+  let gpuOrderAnnouncement = $state("");
+  let queuedGpuOrder: string[] | null = null;
+  let savingGpuOrder = false;
   let savingClusterPolicy = $state(false);
   let clusterHelperBudgetPreset = $state<string>("auto");
   let clusterHelperBudgetCustomGb = $state<string>("");
@@ -301,16 +310,48 @@
         map.set(savedId, { peer_id: savedId, path: null, authorized: true });
       }
     }
-    return [...map.values()].sort((a, b) => {
+    const automatic = [...map.values()].sort((a, b) => {
       const aOnline = a.path !== null && a.path !== undefined;
       const bOnline = b.path !== null && b.path !== undefined;
       if (aOnline !== bOnline) return aOnline ? -1 : 1;
       const aSelected = Boolean(clusterSelectedPeers[a.peer_id]);
       const bSelected = Boolean(clusterSelectedPeers[b.peer_id]);
       if (aSelected !== bSelected) return aSelected ? -1 : 1;
-      return a.peer_id.localeCompare(b.peer_id);
+      const room =
+        (peerMetadataFor(b.peer_id)?.usable_bytes ?? 0) -
+        (peerMetadataFor(a.peer_id)?.usable_bytes ?? 0);
+      return room || a.peer_id.localeCompare(b.peer_id);
     });
+    const order = orderGpus(
+      automatic.map((peer) => peer.peer_id),
+      clusterGpuOrder,
+    );
+    return clusterGpuOrder.length === 0
+      ? automatic
+      : automatic.sort((a, b) => order.indexOf(a.peer_id) - order.indexOf(b.peer_id));
   });
+  let gpuOrder = $derived(
+    gpuOrderPreview ??
+      orderGpus(
+        clusterHelperCandidates.map((peer) => peer.peer_id),
+        clusterGpuOrder,
+      ),
+  );
+  /** The chosen helpers, in the order a manual tensor split counts them. */
+  let splitHelpers = $derived(
+    helpersToSave(
+      clusterHelperCandidates
+        .map((peer) => peer.peer_id)
+        .filter((id) => Boolean(clusterSelectedPeers[id])),
+      clusterStatus?.cluster_rpc_peers ?? [],
+    ),
+  );
+  /** The devices that take part, in fill order (for the numbers in the list). */
+  let activeGpuOrder = $derived(
+    gpuOrder.filter((id) =>
+      id === THIS_DEVICE ? !clusterExcludeLocal : Boolean(clusterSelectedPeers[id]),
+    ),
+  );
 
   function peerMetadataFor(peerId: string) {
     return clusterStatus?.peer_metadata?.[peerId] ?? null;
@@ -338,7 +379,10 @@
     return parts.length > 0 ? parts.join(" · ") : null;
   }
 
-  function peerStatusHint(peerId: string): { text: string; tone: "warn" | "danger" } | null {
+  function peerStatusHint(
+    peerId: string,
+    connected: boolean,
+  ): { text: string; tone: "warn" | "danger" } | null {
     const meta = peerMetadataFor(peerId);
     if (!meta) return null;
     if (meta.status === "refused") {
@@ -351,6 +395,10 @@
       }
       if (reason.includes("paused") || reason.includes("battery")) {
         return { text: "Paused", tone: "warn" };
+      }
+      if (reason.includes("in use")) {
+        // Its last word before it went away says nothing about now.
+        return connected ? { text: "In use by another computer", tone: "warn" } : null;
       }
       return { text: "Refused", tone: "danger" };
     }
@@ -2579,6 +2627,8 @@
         return " · refused";
       case "update_required":
         return " · update required";
+      case "in_use":
+        return " · in use by another computer";
       default:
         return status ? ` · ${status}` : "";
     }
@@ -3016,6 +3066,7 @@
           overview?.pool?.local_excluded ??
           overview?.status.cluster_exclude_local;
         clusterExcludeLocal = typeof rawExcludeLocal === "boolean" ? rawExcludeLocal : false;
+        if (!savingGpuOrder) clusterGpuOrder = response.status.cluster_gpu_order ?? [];
       }
     } catch {
       if (!preserveDrafts && request === clusterRequest) {
@@ -3124,7 +3175,7 @@
       showToast(
         mode === "spread"
           ? "Slice distribution set to Spread Across GPUs"
-          : "Slice distribution set to Local First",
+          : "Slice distribution set to Fill in Order",
       );
     } catch (err) {
       clusterSpreadMode = prev;
@@ -3135,6 +3186,97 @@
     } finally {
       savingClusterPolicy = false;
     }
+  }
+
+  function gpuName(id: string): string {
+    if (id === THIS_DEVICE) {
+      return (
+        overview?.status.device_name || overview?.probe?.hardware.device_name || "This device"
+      );
+    }
+    return (
+      peerLabelsDraft[id]?.trim() ||
+      peerMetadataFor(id)?.device_name?.trim() ||
+      shortPeerId(id)
+    );
+  }
+
+  /** Applies at once, without a restart. Quick changes are saved one by one. */
+  async function saveGpuOrder(order: string[]) {
+    let saved = clusterGpuOrder;
+    clusterGpuOrder = order;
+    queuedGpuOrder = order;
+    if (savingGpuOrder) return;
+    savingGpuOrder = true;
+    clusterError = null;
+    try {
+      while (queuedGpuOrder) {
+        const next: string[] = queuedGpuOrder;
+        queuedGpuOrder = null;
+        const status = await lucidApi.updateSettings({ cluster_gpu_order: next });
+        saved = next;
+        if (overview) overview = { ...overview, status };
+      }
+    } catch (err) {
+      queuedGpuOrder = null;
+      clusterGpuOrder = saved;
+      gpuOrderAnnouncement = "The GPU order was not saved";
+      clusterError = err instanceof Error ? err.message : "Could not save the GPU order.";
+    } finally {
+      savingGpuOrder = false;
+    }
+  }
+
+  async function handleMoveGpu(id: string, step: -1 | 1) {
+    const next = moveGpu(gpuOrder, id, gpuOrder.indexOf(id) + step);
+    if (next === gpuOrder) return;
+    const position = next.indexOf(id);
+    gpuOrderAnnouncement = `${gpuName(id)} is now ${position + 1} of ${next.length}`;
+    void saveGpuOrder(next);
+    // The row moved, so keep the keyboard on it.
+    await tick();
+    const row = document.getElementById(`gpu-order-${id}`);
+    const same = row?.querySelector<HTMLButtonElement>(step < 0 ? ".gpu-up" : ".gpu-down");
+    const other = row?.querySelector<HTMLButtonElement>(step < 0 ? ".gpu-down" : ".gpu-up");
+    (same?.disabled ? other : same)?.focus();
+  }
+
+  function handleGpuDragStart(event: DragEvent, id: string) {
+    draggedGpu = id;
+    if (!event.dataTransfer) return;
+    event.dataTransfer.setData("application/x-lucid-gpu", id);
+    event.dataTransfer.effectAllowed = "move";
+    const row = document.getElementById(`gpu-order-${id}`);
+    if (row) event.dataTransfer.setDragImage(row, 12, row.offsetHeight / 2);
+  }
+
+  function handleGpuDragOver(event: DragEvent, id: string) {
+    if (!draggedGpu) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+    if (id === draggedGpu) return;
+    // Swap once the dragged row would end up under the pointer. Any earlier,
+    // a taller row would still be there afterwards and swap straight back.
+    const box = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    const height = document.getElementById(`gpu-order-${draggedGpu}`)?.offsetHeight ?? 0;
+    const target = gpuOrder.indexOf(id);
+    const movingDown = gpuOrder.indexOf(draggedGpu) < target;
+    if (movingDown ? event.clientY >= box.bottom - height : event.clientY <= box.top + height) {
+      gpuOrderPreview = moveGpu(gpuOrder, draggedGpu, target);
+    }
+  }
+
+  function handleGpuDrop(event: DragEvent) {
+    if (!draggedGpu) return;
+    event.preventDefault();
+    const order = gpuOrderPreview;
+    handleGpuDragEnd();
+    if (order) void saveGpuOrder(order);
+  }
+
+  function handleGpuDragEnd() {
+    draggedGpu = null;
+    gpuOrderPreview = null;
   }
 
   async function handleTogglePauseOnRelayed(enabled: boolean) {
@@ -3277,9 +3419,7 @@
     try {
       busy = true;
       clusterError = null;
-      const peers = clusterHelperCandidates
-        .map((p) => p.peer_id)
-        .filter((id) => Boolean(clusterSelectedPeers[id]));
+      const peers = splitHelpers;
       const split =
         !clusterAutoSplit && peers.length > 0 && clusterSplitDraft.trim().length > 0
           ? clusterSplitDraft.trim()
@@ -6292,7 +6432,7 @@
                         <span
                           class="chip"
                           class:sharing={helper.status === "online"}
-                          class:warn={helper.status === "stale" || helper.status === "update_required"}
+                          class:warn={helper.status === "stale" || helper.status === "update_required" || helper.status === "in_use"}
                           class:danger={helper.status === "refused"}
                         >
                           {helper.label} · {formatSliceCount(helper.slices)}{helper.backend == null ? "" : ` · ${helper.backend.toUpperCase()}`}{helperStatusTag(helper.status)}
@@ -6348,7 +6488,7 @@
                 {#if clusterSpreadMode === "spread"}
                   Spreads active model slices across this device and online circle GPUs.
                 {:else}
-                  Runs models on this GPU when they fit locally, and shards larger models across helpers.
+                  Fills one GPU at a time, from the top of the helper list below.
                 {/if}
               </p>
             </div>
@@ -6362,7 +6502,7 @@
                 disabled={savingClusterPolicy || busy}
                 onclick={() => handleSpreadModeChange("local_first")}
               >
-                Local First
+                Fill in Order
               </button>
               <button
                 type="button"
@@ -6477,6 +6617,14 @@
           <p class="row-help">
             Select authorized circle devices to split one model across multiple GPUs over
             encrypted peer tunnels. Helpers must also have Tier 1 enabled.
+            {#if clusterHelperCandidates.length > 0}
+              {#if clusterSpreadMode === "spread"}
+                Every GPU takes a share. The order decides which join first when a model has fewer
+                slices than you have GPUs.
+              {:else}
+                The top GPU fills up first. Drag to change the order.
+              {/if}
+            {/if}
           </p>
           {#if clusterHelperCandidates.length === 0}
             <p class="row-help">
@@ -6484,72 +6632,137 @@
               your other machines first.
             </p>
           {:else}
-            <ul class="peer-list connection-list">
-              {#each clusterHelperCandidates as peer (peer.peer_id)}
-                {@const hwChip = peerHardwareChip(peer.peer_id)}
-                {@const hint = peerStatusHint(peer.peer_id)}
-                <li class="peer-row">
-                  <label class="toggle-row" style="gap: 8px; cursor: pointer; flex: 1;">
-                    <input
-                      type="checkbox"
-                      checked={Boolean(clusterSelectedPeers[peer.peer_id])}
-                      onchange={(e) => {
-                        clusterSelectedPeers = {
-                          ...clusterSelectedPeers,
-                          [peer.peer_id]: e.currentTarget.checked,
-                        };
-                      }}
-                      disabled={busy}
-                    />
-                    <input
-                      type="text"
-                      class="device-label-input"
-                      placeholder={peerDisplayPlaceholder(peer.peer_id)}
-                      value={peerLabelsDraft[peer.peer_id] ?? ""}
-                      oninput={(e) => {
-                        peerLabelsDraft = {
-                          ...peerLabelsDraft,
-                          [peer.peer_id]: e.currentTarget.value,
-                        };
-                      }}
-                      disabled={busy}
-                      aria-label="Friendly device name"
-                    />
-                  </label>
-                  <span class="peer-badges">
-                    {#if hwChip}
-                      <span class="chip">{hwChip}</span>
-                    {/if}
-                    {#if hint}
-                      <span class="chip" class:warn={hint.tone === "warn"} class:danger={hint.tone === "danger"}>{hint.text}</span>
-                      {#if hint.text === "Needs reciprocal invite"}
-                        <button
-                          type="button"
-                          class="chip return-invite-btn"
-                          disabled={busy}
-                          onclick={handleSendReturnInvite}
-                          title="Create a Mutual Circle invite to send to this device"
-                        >
-                          Send Return Invite
-                        </button>
+            <ul
+              class="peer-list connection-list gpu-order-list"
+              ondragover={(event) => {
+                // Gaps between rows accept the drop too.
+                if (draggedGpu) event.preventDefault();
+              }}
+              ondrop={handleGpuDrop}
+            >
+              {#each gpuOrder as id, index (id)}
+                {@const peer = clusterHelperCandidates.find((entry) => entry.peer_id === id)}
+                <li
+                  class="peer-row"
+                  class:gpu-dragging={draggedGpu === id}
+                  id="gpu-order-{id}"
+                  ondragover={(event) => handleGpuDragOver(event, id)}
+                >
+                  <!-- svelte-ignore a11y_no_static_element_interactions (the buttons beside it do the same) -->
+                  <span
+                    class="gpu-grip"
+                    draggable={!busy}
+                    title="Drag to reorder"
+                    aria-hidden="true"
+                    ondragstart={(event) => handleGpuDragStart(event, id)}
+                    ondragend={handleGpuDragEnd}
+                  >⠿</span>
+                  <span class="gpu-position">
+                    {activeGpuOrder.includes(id) ? activeGpuOrder.indexOf(id) + 1 : "–"}
+                  </span>
+                  {#if peer}
+                    {@const hwChip = peerHardwareChip(peer.peer_id)}
+                    {@const hint = peerStatusHint(peer.peer_id, peer.path != null)}
+                    <label class="toggle-row" style="gap: 8px; cursor: pointer; flex: 1;">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(clusterSelectedPeers[peer.peer_id])}
+                        onchange={(e) => {
+                          clusterSelectedPeers = {
+                            ...clusterSelectedPeers,
+                            [peer.peer_id]: e.currentTarget.checked,
+                          };
+                        }}
+                        disabled={busy}
+                      />
+                      <input
+                        type="text"
+                        class="device-label-input"
+                        placeholder={peerDisplayPlaceholder(peer.peer_id)}
+                        value={peerLabelsDraft[peer.peer_id] ?? ""}
+                        oninput={(e) => {
+                          peerLabelsDraft = {
+                            ...peerLabelsDraft,
+                            [peer.peer_id]: e.currentTarget.value,
+                          };
+                        }}
+                        disabled={busy}
+                        aria-label="Friendly device name"
+                      />
+                    </label>
+                    <span class="peer-badges">
+                      {#if hwChip}
+                        <span class="chip">{hwChip}</span>
                       {/if}
-                    {/if}
-                    <span class="chip sharing">Circle authorized</span>
-                    {#if peer.path}
-                      <span class="chip">{connectionPathLabel(peer.path)}</span>
-                    {:else}
-                      <span class="chip">Offline</span>
-                    {/if}
+                      {#if hint}
+                        <span class="chip" class:warn={hint.tone === "warn"} class:danger={hint.tone === "danger"}>{hint.text}</span>
+                        {#if hint.text === "Needs reciprocal invite"}
+                          <button
+                            type="button"
+                            class="chip return-invite-btn"
+                            disabled={busy}
+                            onclick={handleSendReturnInvite}
+                            title="Create a Mutual Circle invite to send to this device"
+                          >
+                            Send Return Invite
+                          </button>
+                        {/if}
+                      {/if}
+                      <span class="chip sharing">Circle authorized</span>
+                      {#if peer.path}
+                        <span class="chip">{connectionPathLabel(peer.path)}</span>
+                      {:else}
+                        <span class="chip">Offline</span>
+                      {/if}
+                    </span>
+                  {:else}
+                    <span class="gpu-this-device">{gpuName(id)}</span>
+                    <span class="peer-badges">
+                      {#if gpuPool?.local_backend}
+                        <span class="chip">{formatBackendShort(gpuPool.local_backend)}</span>
+                      {/if}
+                      {#if clusterExcludeLocal}
+                        <span class="chip warn">Excluded</span>
+                      {/if}
+                      <span class="chip sharing">This device</span>
+                    </span>
+                  {/if}
+                  <span class="gpu-move">
+                    <button
+                      type="button"
+                      class="ghost gpu-up"
+                      disabled={busy || index === 0}
+                      aria-label="Move {gpuName(id)} up"
+                      onclick={() => handleMoveGpu(id, -1)}
+                    >▲</button>
+                    <button
+                      type="button"
+                      class="ghost gpu-down"
+                      disabled={busy || index === gpuOrder.length - 1}
+                      aria-label="Move {gpuName(id)} down"
+                      onclick={() => handleMoveGpu(id, 1)}
+                    >▼</button>
                   </span>
                 </li>
               {/each}
             </ul>
+            <p class="gpu-order-announcement" role="status" aria-live="polite">{gpuOrderAnnouncement}</p>
+            {#if clusterGpuOrder.length > 0}
+              <button
+                type="button"
+                class="ghost small"
+                disabled={busy}
+                onclick={() => saveGpuOrder([])}
+              >
+                Use automatic order
+              </button>
+            {/if}
             <div class="field-row" style="margin-top: 10px;">
               <label class="row-help" for="cluster-split-input">
                 {#if clusterAutoSplit}
                   Manual tensor split override (turn off Auto-Split above to edit)
                 {:else}
-                  Manual tensor split override (overrides Auto-Split — helpers in order, then this device, e.g. 10,10,80)
+                  Manual tensor split override (overrides Auto-Split — {splitHelpers.map(gpuName).join(", ") || "helpers"}, then this device, e.g. 10,10,80)
                 {/if}
               </label>
               <input
@@ -9833,6 +10046,53 @@
     border-radius: 9px;
     background: var(--bg-subtle);
     font-size: 12.5px;
+  }
+
+  .gpu-order-list {
+    max-height: 360px;
+  }
+
+  .gpu-dragging {
+    opacity: 0.45;
+  }
+
+  .gpu-grip {
+    cursor: grab;
+    color: var(--text-secondary);
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  .gpu-position {
+    min-width: 1.2em;
+    text-align: center;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .gpu-this-device {
+    flex: 1;
+    font-weight: 600;
+  }
+
+  .gpu-move {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .gpu-move button {
+    padding: 1px 6px;
+    font-size: 9px;
+    line-height: 1.3;
+  }
+
+  .gpu-order-announcement {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
   }
 
   .field {

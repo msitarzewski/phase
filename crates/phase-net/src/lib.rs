@@ -18,10 +18,10 @@ pub mod protocol;
 
 pub use discovery::{
     is_allowed_tor_multiaddr, parse_tor_dial_target, BlobStream, BlobStreamHandler,
-    CapacityOfferHandler, CapacityOfferReply, Discovery, DiscoveryConfig, JobRelayHandler,
-    JobRelayLiveStream, JobRelayStreamHandler, NatReachability, NearbyMdnsPeer, PairHandler,
-    PeerTransportMetrics, ReachabilityConfig, ReachabilityConnection, ReachabilityPath,
-    ReachabilityRole, ReachabilitySnapshot, RelayServerLimits, RendezvousPeer,
+    BlobTransferHandler, CapacityOfferHandler, CapacityOfferReply, Discovery, DiscoveryConfig,
+    JobRelayHandler, JobRelayLiveStream, JobRelayStreamHandler, NatReachability, NearbyMdnsPeer,
+    PairHandler, PeerTransportMetrics, ReachabilityConfig, ReachabilityConnection,
+    ReachabilityPath, ReachabilityRole, ReachabilitySnapshot, RelayServerLimits, RendezvousPeer,
     RendezvousServerLimits, ShardHydrateHandler, ShardHydrateReply, ShardRpcAdmission,
     ShardRpcHandler, ShardRpcLocalEndpoint, ShardRpcRevocation, ShardRpcSessionEnd,
     ShardRpcSessionReport, ShardRpcTrafficCounters, ShardRpcTunnel, ShardStageHandler,

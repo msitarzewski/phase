@@ -105,6 +105,10 @@ const SEARCH_QUERY_MAX_TOKENS: u32 = 48;
 const SEARCH_QUERY_BUDGET: Duration = Duration::from_secs(8);
 const SEARCH_QUERY_CONTEXT_MESSAGES: usize = 6;
 const SEARCH_QUERY_CONTEXT_CHARS: usize = 400;
+/// What a search may take from earlier in the chat: a short name and one plain
+/// word ("Boompala song by Le Sserafim"), not what was said about it.
+const MAX_BORROWED_NAMES: usize = 3;
+const MAX_BORROWED_WORDS: usize = 4;
 const MAX_VERIFY_QUESTION_CHARS: usize = 1_500;
 /// Appended (server-controlled, fixed text) when the user opted into spoken replies.
 const SPOKEN_STYLE_PROMPT: &str = "The user is listening to your reply read aloud by an on-device voice. Write in natural, clear spoken sentences: avoid Markdown tables, raw URLs, ASCII art, emoji and long bullet lists, and include code only when the user asks for it. Explain key ideas conversationally while staying accurate and complete. Markdown links are fine; only their labels are read aloud.";
@@ -2971,6 +2975,8 @@ fn has_explicit_search_cue(lower: &str) -> bool {
         })
 }
 
+/// "Search again", "no, try again. You missed one": a clause that says little
+/// more than that. "What is the AWS retry policy?" is a question of its own.
 fn is_retry_search_followup(prompt: &str) -> bool {
     let lower = prompt.to_ascii_lowercase();
     const RETRY_PHRASES: &[&str] = &[
@@ -2982,7 +2988,15 @@ fn is_retry_search_followup(prompt: &str) -> bool {
         "search the internet again",
         "search the web again",
     ];
-    RETRY_PHRASES.iter().any(|p| lower.contains(p))
+    lower
+        .split(['.', ',', '!', '?', ';', ':', '\n'])
+        .any(|clause| {
+            RETRY_PHRASES.iter().any(|p| {
+                clause
+                    .split_once(p)
+                    .is_some_and(|(a, b)| non_meta_keywords(&format!("{a} {b}")).len() <= 1)
+            })
+        })
 }
 
 fn is_pure_transform_followup(prompt: &str) -> bool {
@@ -3318,46 +3332,207 @@ fn supported_search_query(answer: &str, conversation: &[ChatMessage]) -> Option<
     .then_some(query)
 }
 
-/// Whether `query` is a search for the last message in `thread`, and not only
-/// for something said before it: an earlier subject must not reach the search
-/// provider when the user has moved on. It has to share a word with that
-/// message, unless the message leaves its subject to the chat ("why?", "how old
-/// are they?"). Other languages have no word list here, and models often answer
-/// them in English, so for a message without any small English word, a word that
-/// is new to the chat counts as well.
+/// Whether `query` is a search for the last message in `thread`: an earlier
+/// subject or detail must not reach the search provider when the user has moved
+/// on. A message that is complete on its own lends the query no word from before
+/// it. One that leaves its subject to the chat may borrow a short one. The query
+/// also has to share a word with the message, if that has words to share.
+///
+/// Other languages have no word list here, so there the limit on borrowed words
+/// has to do. Models often answer them in English, so a word that is new to the
+/// chat counts like a shared one.
 fn asks_for_latest(query: &str, thread: &[ChatMessage]) -> bool {
     let Some((latest, earlier)) = thread.split_last() else {
         return false;
     };
-    let mut subject = HashSet::new();
-    let mut refers_back = false;
-    let mut english = false;
-    for word in latest
-        .content
-        .to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|word| word.chars().count() >= 2)
-    {
-        english |= word.is_ascii() && extract_search_keywords(word).is_empty();
-        match word {
-            "it" | "its" | "they" | "them" | "their" | "theirs" | "he" | "him" | "his" | "she"
-            | "her" | "hers" | "that" | "this" | "these" | "those" => refers_back = true,
-            "more" | "else" | "example" | "examples" | "explain" | "continue" | "did" | "does"
-            | "had" | "will" | "would" | "could" | "should" | "there" | "any" | "many" | "much"
-            | "really" | "so" | "not" => english = true,
-            _ if is_meta_verification_word(word) => {}
-            _ => subject.extend(search_terms(word)),
-        }
-    }
-    let wanted = search_terms(query);
-    if !wanted.is_disjoint(&subject) || subject.is_empty() || (refers_back && subject.len() == 1) {
-        return true;
-    }
+    let own = OwnWords::of(&latest.content);
     let said_before: HashSet<String> = earlier
         .iter()
         .flat_map(|m| search_terms(&m.content))
         .collect();
-    !english && !wanted.is_subset(&said_before)
+    let (borrowed, names) = borrowed_words(query, &search_terms(&latest.content), &said_before);
+    let limits = if own.complete {
+        (0, 0)
+    } else {
+        (MAX_BORROWED_WORDS, MAX_BORROWED_NAMES)
+    };
+    let wanted = search_terms(query);
+    borrowed <= limits.0
+        && names <= limits.1
+        && (!wanted.is_disjoint(&own.subject)
+            || own.subject.is_empty()
+            || (own.pronoun && own.subject.len() == 1)
+            || (!own.english && !wanted.is_subset(&said_before)))
+}
+
+/// What a message says without the chat around it.
+struct OwnWords {
+    /// The [`search_terms`] of the words that say what it is about.
+    subject: HashSet<String>,
+    english: bool,
+    /// Has a pronoun for something it does not name.
+    pronoun: bool,
+    /// English, and leaves nothing to the chat: not "why?", "how old are they?",
+    /// "what's the budget?" or "what about Tokyo?".
+    complete: bool,
+}
+
+impl OwnWords {
+    fn of(message: &str) -> Self {
+        let small = |word: &str| {
+            (word.is_ascii() && extract_search_keywords(word).is_empty())
+                || matches!(
+                    word,
+                    "more"
+                        | "else"
+                        | "example"
+                        | "examples"
+                        | "explain"
+                        | "continue"
+                        | "did"
+                        | "does"
+                        | "had"
+                        | "would"
+                        | "could"
+                        | "should"
+                        | "there"
+                        | "any"
+                        | "many"
+                        | "much"
+                        | "really"
+                        | "not"
+                        | "which"
+                        | "whose"
+                )
+        };
+        let shouted = !message.chars().any(char::is_lowercase);
+        let mut subject = HashSet::new();
+        let (mut english, mut named) = (false, false);
+        let (mut pronoun, mut open) = (false, false);
+        for sentence in message.split(['.', '?', '!', '\n']) {
+            let words: Vec<(String, bool)> = split_words(sentence)
+                .map(|word| {
+                    let capital = !shouted && word.contains(char::is_uppercase);
+                    (word.to_lowercase(), capital)
+                })
+                .collect();
+            for (i, (word, capital)) in words.iter().enumerate() {
+                let at = |i: usize| words.get(i).map_or("", |(word, _)| word.as_str());
+                let before = if i == 0 { "" } else { at(i - 1) };
+                // German, French, Spanish, Portuguese and Italian use these too.
+                english |=
+                    small(word) && !matches!(word.as_str(), "was" | "me" | "do" | "on" | "or");
+                match word.as_str() {
+                    // "this week", "the world": nothing said earlier.
+                    "this" | "these" | "the" if is_known_to_all(at(i + 1)) => {}
+                    // "the company that makes ...", not "is that true".
+                    "that" if i > 0 && i + 2 < words.len() && !small(before) => {}
+                    // In "when did Apple release its ..." the name is right there.
+                    "it" | "its" | "they" | "them" | "their" | "theirs" | "he" | "him" | "his"
+                    | "she" | "her" | "hers" | "that" | "this" | "these" | "those" => {
+                        pronoun |= !named;
+                    }
+                    // "the budget", not "the Beatles" or "the capital of France".
+                    "the" => {
+                        let is_name = words.get(i + 1).is_some_and(|next| next.1);
+                        let completed = at(i + 2) == "that"
+                            || words.iter().skip(i + 2).any(|(word, _)| word == "of")
+                            || [at(i + 2), at(i + 3)].iter().any(|word| {
+                                matches!(*word, "in" | "for" | "at" | "on" | "from" | "to")
+                            });
+                        open |= !is_name && !completed;
+                    }
+                    "and" if i == 0 => open = true,
+                    "about" if matches!(before, "what" | "how") => open = true,
+                    _ if small(word) || is_meta_verification_word(word) => {}
+                    _ => {
+                        named |= *capital && i > 0;
+                        subject.extend(search_terms(word));
+                    }
+                }
+            }
+        }
+        let one_word = subject.len() <= 1 && !named;
+        Self {
+            complete: english && !pronoun && !open && !one_word,
+            subject,
+            english,
+            pronoun,
+        }
+    }
+}
+
+/// What "this" and "the" can point at without anybody having mentioned it.
+fn is_known_to_all(word: &str) -> bool {
+    matches!(
+        word,
+        "day"
+            | "days"
+            | "morning"
+            | "evening"
+            | "night"
+            | "week"
+            | "weekend"
+            | "month"
+            | "year"
+            | "summer"
+            | "winter"
+            | "world"
+            | "web"
+            | "internet"
+            | "moon"
+            | "sun"
+            | "earth"
+    )
+}
+
+/// How many different words of `query` come from `said_before` and not from the
+/// message itself (`own`), and how many of those are not plain lower-case words.
+/// Where words are not spaced, a copied stretch of up to nine letters is one.
+fn borrowed_words(
+    query: &str,
+    own: &HashSet<String>,
+    said_before: &HashSet<String>,
+) -> (usize, usize) {
+    let borrowed = |term: &String| said_before.contains(term) && !own.contains(term);
+    let mut seen = HashSet::new();
+    let (mut all, mut names) = (0, 0);
+    for word in split_words(query).filter(|word| seen.insert(word.to_lowercase())) {
+        let count = if word.starts_with(is_unspaced) {
+            let letters: Vec<char> = word.chars().collect();
+            let pairs: Vec<String> = letters.windows(2).map(|p| p.iter().collect()).collect();
+            pairs
+                .split(|pair| !borrowed(pair))
+                .map(|copied| copied.len().div_ceil(8))
+                .sum()
+        } else {
+            search_terms(&word).iter().filter(|t| borrowed(t)).count()
+        };
+        all += count;
+        if !word.starts_with(char::is_lowercase) {
+            names += count;
+        }
+    }
+    (all, names)
+}
+
+/// The words of `text` of two letters or more. "Boompalaの歌" is two words.
+fn split_words(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|c: char| !c.is_alphanumeric())
+        .flat_map(|word| {
+            word.chars()
+                .collect::<Vec<_>>()
+                .chunk_by(|a, b| is_unspaced(*a) == is_unspaced(*b))
+                .map(|letters| letters.iter().collect::<String>())
+                .collect::<Vec<_>>()
+        })
+        .filter(|word| word.chars().count() >= 2)
+}
+
+/// Letters of scripts that do not put spaces between words, and Hangul, whose
+/// words carry endings.
+fn is_unspaced(c: char) -> bool {
+    matches!(c, '\u{0e00}'..='\u{0eff}' | '\u{2e80}'..)
 }
 
 /// Keeps punctuation that belongs to a word ("C++", "3.11", "K-pop") and turns
@@ -3382,13 +3557,12 @@ fn without_search_operators(token: &str) -> String {
 /// each, or letter pairs in scripts that do not put spaces between words.
 fn search_terms(text: &str) -> HashSet<String> {
     let mut terms = HashSet::new();
-    for word in text.to_lowercase().split(|c: char| !c.is_alphanumeric()) {
-        let letters: Vec<char> = word.chars().collect();
-        if letters.len() < 2 || (word.is_ascii() && extract_search_keywords(word).is_empty()) {
+    for word in split_words(&text.to_lowercase()) {
+        if word.is_ascii() && extract_search_keywords(&word).is_empty() {
             continue;
         }
-        let unspaced = |c: &char| matches!(*c, '\u{0e00}'..='\u{0eff}' | '\u{2e80}'..);
-        if letters.iter().any(unspaced) {
+        let letters: Vec<char> = word.chars().collect();
+        if is_unspaced(letters[0]) {
             terms.extend(
                 letters
                     .windows(2)
@@ -3591,7 +3765,9 @@ fn is_verification_followup(prompt: &str) -> bool {
                     | "facts"
             )
         });
-    topic_words.len() < 2 || (has_anaphora && topic_words.len() <= 3)
+    // "How to verify email?" is a question of its own.
+    let refers_back = has_anaphora || lower.contains("are you sure");
+    topic_words.is_empty() || (refers_back && topic_words.len() <= 3)
 }
 
 /// Extracts a compact secondary search query targeting concrete named entities,
@@ -3897,17 +4073,11 @@ fn resolve_web_grounding_plan(
     let valid_client = client_query.filter(|q| !last_names_urls && !is_meta_only_query(q));
     let server_resolved = resolve_web_grounding_prompt(messages);
     let primary = valid_client.clone().or_else(|| server_resolved.clone())?;
-    let fallback_query = if valid_client.is_some() {
-        server_resolved
-            .filter(|s| !s.eq_ignore_ascii_case(&primary) && non_meta_keywords(s).len() >= 2)
-    } else if has_prior_context {
-        find_prior_substantive_user(messages, last_idx)
-            .map(|p| truncate_chars(p, MAX_WEB_QUERY_CHARS))
-            .filter(|s| !s.eq_ignore_ascii_case(&primary) && non_meta_keywords(s).len() >= 2)
-            .filter(|s| asks_for_latest(s, &messages[..=last_idx]))
-    } else {
-        None
-    };
+    // An off-topic result is searched again only as the user typed it, never as
+    // an earlier message they did not ask about.
+    let fallback_query = valid_client
+        .and(server_resolved)
+        .filter(|s| !s.eq_ignore_ascii_case(&primary) && non_meta_keywords(s).len() >= 2);
     let subject_keywords = non_meta_keywords(&primary);
     let is_verification = has_verification_cue(&last.to_ascii_lowercase());
     Some(WebGroundingPlan {
@@ -6518,6 +6688,8 @@ mod tests {
                 content: content.to_owned(),
             })
         };
+        let accepted =
+            |answer: &str, latest: &str| supported_search_query(answer, &thread(latest)).is_some();
         // A new question never sends the earlier subject to the search provider,
         // neither as the model's query nor as the retry of an off-topic search.
         for latest in [
@@ -6528,50 +6700,104 @@ mod tests {
             "¿Cuál es la población de Tokio?",
             "東京の人口は？",
         ] {
-            for earlier in ["Project Orchid", "Dana Reyes Project Orchid Austin office"] {
-                assert_eq!(
-                    supported_search_query(earlier, &thread(latest)),
-                    None,
-                    "{latest:?} -> {earlier:?}"
-                );
+            let details = "Dana Reyes Project Orchid Austin office";
+            for query in ["Project Orchid", details, &format!("{details} {latest}")] {
+                assert!(!accepted(query, latest), "{latest:?} -> {query:?}");
             }
             let plan = resolve_web_grounding_plan(&thread(latest), None, false).unwrap();
             assert_eq!(plan.queries, [latest]);
             assert_eq!(plan.fallback_query, None, "{latest:?}");
         }
-        assert_eq!(
-            supported_search_query(
-                "Tokyo population",
-                &thread("What is the population of Tokyo?")
-            )
-            .as_deref(),
-            Some("Tokyo population")
-        );
+
+        // A message that is complete on its own borrows nothing at all.
+        for latest in [
+            "What is the population of Tokyo?",
+            "What is the weather in Tokyo this week?",
+            "Where is Tokyo?",
+            "Best pizza in Chicago?",
+            "When did Apple release its first phone?",
+            "Did the Beatles ever play in Paris?",
+            "Who is the richest person in the world?",
+            "What is the name of the company that makes the iPhone?",
+            "I love Blackpink. Who are they?",
+        ] {
+            let typed = without_search_operators(&latest.replace(['?', '.'], ""));
+            assert!(accepted(&typed, latest), "{latest:?}");
+            for borrowed in ["Dana", "office", "Project Orchid Dana Reyes"] {
+                let query = format!("{typed} {borrowed}");
+                assert!(!accepted(&query, latest), "{query:?}");
+            }
+        }
+
+        // One that leaves its subject to the chat borrows that, and no more.
+        for latest in [
+            "who are its members?",
+            "Who are the team members?",
+            "how old is that building?",
+            "when did that team start?",
+            "what about Tokyo?",
+            "And Tokyo?",
+            "WHO ARE THE MEMBERS?",
+            "¿Quiénes son los miembros?",
+            "Was kostet es?",
+            "멤버는 누구야?",
+        ] {
+            let typed = latest.replace(['?', '¿', '.'], "");
+            let query = format!("{typed} Project Orchid Austin");
+            assert!(accepted(&query, latest), "{query:?}");
+            let query = format!("{typed} Project Orchid Austin Reyes");
+            assert!(!accepted(&query, latest), "{query:?}");
+            let query = format!("{typed} project orchid moves office leads");
+            assert!(!accepted(&query, latest), "{query:?}");
+        }
+
         // Follow-ups as two live models rewrote them.
         for (latest, answer) in [
             ("who are its members?", "Project Orchid members"),
             ("how old is it?", "Project Orchid Austin"),
-            ("who wrote it?", "Project Orchid Austin writers"),
-            ("is that true?", "Project Orchid Austin office"),
+            ("who wrote it?", "Who wrote the office song Project Orchid"),
             ("why?", "why Project Orchid"),
             ("tell me more", "Project Orchid details"),
             ("¿Quién la escribió?", "Who wrote Project Orchid"),
             ("кто её написал?", "Project Orchid songwriter"),
             ("Wann kam es raus?", "Project Orchid release date"),
             ("誰が作曲したの？", "Project Orchid composer"),
+            ("誰が作曲したの？", "誰がOrchidを作曲したか"),
         ] {
-            assert_eq!(
-                supported_search_query(answer, &thread(latest)).as_deref(),
-                Some(answer),
-                "{latest:?}"
-            );
+            assert!(accepted(answer, latest), "{latest:?} -> {answer:?}");
         }
-        // A retry still helps a follow-up that names the earlier subject.
-        let plan = resolve_web_grounding_plan(&thread("Orchid budget overrun"), None, false);
+    }
+
+    #[test]
+    fn web_gateway_counts_borrowed_words_in_every_script() {
+        let count = |query: &str, own: &str, before: &str| {
+            borrowed_words(query, &search_terms(own), &search_terms(before))
+        };
+        let before = "Boompala is a song by the K-pop group Le Sserafim";
         assert_eq!(
-            plan.unwrap().fallback_query.as_deref(),
-            Some("Tell me about Project Orchid")
+            count("Boompala song by Le Sserafim", "who wrote it", before),
+            (4, 3)
         );
+        assert_eq!(
+            count("Sserafim SSERAFIM members", "members", before),
+            (1, 1)
+        );
+        // A name is one word, whatever its length in letter pairs.
+        assert_eq!(
+            count("르세라핌 멤버", "멤버는 누구야", "르세라핌의 노래"),
+            (1, 1)
+        );
+        assert_eq!(
+            count("ルセラフィムの作曲者", "作曲したの", "ルセラフィムの歌"),
+            (1, 1)
+        );
+        // Without spaces, separate details still count one by one.
+        let before = "张伟负责兰花项目，北京办公室";
+        assert_eq!(
+            count("东京人口张伟兰花项目北京办公室", "东京人口", before),
+            (3, 3)
+        );
+        assert_eq!(count("Orchidの人口", "東京の人口", "Orchid"), (1, 1));
     }
 
     #[test]
