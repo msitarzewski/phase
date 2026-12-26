@@ -2829,7 +2829,7 @@ fn scan_huggingface_snapshot_dir(
         let Some(name) = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else {
             continue;
         };
-        if is_mmproj_filename(&name) || is_mtp_draft_filename(&name) {
+        if is_mmproj_filename(&name) {
             continue;
         }
         // Only follow symlinks that resolve strictly within this HF repo cache.
@@ -2843,6 +2843,9 @@ fn scan_huggingface_snapshot_dir(
             continue;
         };
         if !target_meta.is_file() || !has_gguf_magic(&canon_target) {
+            continue;
+        }
+        if crate::shard_plan::is_draft_head_file(&canon_target, &name) {
             continue;
         }
         if let Some(reason) = crate::shard_plan::gguf_llama_cpp_incompatibility(&canon_target) {
@@ -3236,7 +3239,7 @@ fn scan_gguf_dir_recursive(
         let Some(name) = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else {
             continue;
         };
-        if is_mmproj_filename(&name) || is_mtp_draft_filename(&name) {
+        if is_mmproj_filename(&name) || crate::shard_plan::is_draft_head_file(&path, &name) {
             continue;
         }
         let mmproj = find_sibling_mmproj(&path);

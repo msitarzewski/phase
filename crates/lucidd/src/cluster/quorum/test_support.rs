@@ -36,6 +36,8 @@ pub(crate) enum Behavior {
         slices: u32,
     },
     Refuse,
+    /// Another coordinator's model is loaded on it.
+    InUse,
     /// The request fails in transit (missed poll).
     Fail,
     /// A v0.2.0 helper: the protocol is not supported.
@@ -164,6 +166,11 @@ impl OfferTransport for FakeTransport {
             Behavior::RateLimited => {
                 return Ok(CapacityOfferReply::Refused(
                     CAPACITY_OFFER_RATE_LIMITED_REASON.to_string(),
+                ))
+            }
+            Behavior::InUse => {
+                return Ok(CapacityOfferReply::Refused(
+                    crate::shard_worker::SHARD_RPC_IN_USE.into(),
                 ))
             }
             Behavior::Refuse => {

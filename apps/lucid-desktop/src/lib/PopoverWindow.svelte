@@ -215,7 +215,9 @@
             ? "Update needed"
             : h?.status === "refused"
               ? "Paused"
-              : "Offline";
+              : h?.status === "in_use"
+                ? "In use by another computer"
+                : "Offline";
       rows.push({
         name,
         detail,
