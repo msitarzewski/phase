@@ -51,6 +51,8 @@ pub const MAX_DEVICE_NAME_LEN: usize = 64;
 pub const MAX_HARDWARE_SUMMARY_LEN: usize = 96;
 /// Maximum number of saved peer device labels in `node.toml`.
 pub const MAX_PEER_LABELS: usize = 64;
+/// Bounded device count in `cluster_gpu_order`.
+pub const MAX_CLUSTER_GPU_ORDER: usize = 65;
 /// Most models an operator may pin warm at once. Every pin can hold a whole
 /// model (and its helpers' slices) in memory indefinitely, so the list stays
 /// short; the worker's resident cap still bounds what is actually loaded.
@@ -143,11 +145,15 @@ pub enum ClusterSplitMode {
     Default,
 }
 
+/// This device's entry in [`NodeConfig::cluster_gpu_order`].
+pub const THIS_DEVICE: &str = "local";
+
 /// How slice-quorum planning distributes slices across Local + online helpers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClusterSpreadMode {
-    /// Fill local GPU memory first and spill only overflow slices to helpers.
+    /// Fill one GPU after another in [`NodeConfig::cluster_gpu_order`]; by
+    /// default this device first, spilling only overflow slices to helpers.
     #[default]
     LocalFirst,
     /// Distribute slices proportionally across local + online helpers by usable capacity.
@@ -255,6 +261,12 @@ pub struct NodeConfig {
     /// transformer layers run strictly on online helpers.
     #[serde(default)]
     pub cluster_exclude_local: bool,
+    /// Coordinator side: the order GPUs are filled in, first to last. Entries
+    /// are helper PeerIds and [`THIS_DEVICE`]. Empty means automatic: this
+    /// device, then the helper with the most room. A helper that is not listed
+    /// comes after every listed one; this device, when not listed, is first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cluster_gpu_order: Vec<String>,
     /// Optional custom relay/bootstrap multiaddrs (empty = use default
     /// `bootstrap.phasebased.net` DNS TXT discovery).
     pub bootstrap_peers: Vec<String>,
@@ -306,6 +318,7 @@ impl Default for NodeConfig {
             cluster_spread_mode: ClusterSpreadMode::LocalFirst,
             cluster_pause_on_relayed: false,
             cluster_exclude_local: false,
+            cluster_gpu_order: Vec::new(),
             bootstrap_peers: Vec::new(),
             device_name: None,
             disk_budget_bytes: None,
@@ -791,6 +804,18 @@ fn validate_node_config(cfg: &NodeConfig) -> Result<()> {
         cfg.cluster_tensor_split.as_deref(),
     )
     .map_err(|err| anyhow::anyhow!("{err}"))?;
+    if cfg.cluster_gpu_order.len() > MAX_CLUSTER_GPU_ORDER {
+        bail!("cluster_gpu_order exceeds the maximum of {MAX_CLUSTER_GPU_ORDER} devices");
+    }
+    let mut ordered = std::collections::HashSet::new();
+    for device in &cfg.cluster_gpu_order {
+        if device != THIS_DEVICE && device.parse::<phase_net::PeerId>().is_err() {
+            bail!("cluster_gpu_order entries must be PeerIds or \"{THIS_DEVICE}\"");
+        }
+        if !ordered.insert(device) {
+            bail!("cluster_gpu_order lists the same device twice");
+        }
+    }
     if let Some(budget) = cfg.cluster_helper_budget_bytes {
         if !(MIN_CLUSTER_HELPER_BUDGET_BYTES..=MAX_CLUSTER_HELPER_BUDGET_BYTES).contains(&budget) {
             bail!(
@@ -1091,6 +1116,31 @@ mod tests {
         assert_eq!(cfg.cluster_split_mode(), ClusterSplitMode::Auto);
         assert_eq!(cfg.cluster_spread_mode, ClusterSpreadMode::LocalFirst);
         assert!(!cfg.cluster_pause_on_relayed);
+    }
+
+    #[test]
+    fn a_gpu_order_round_trips_and_is_validated() {
+        let dir = TempDir::new().unwrap();
+        let cfg_path = dir.path().join("node.toml");
+        let store = NodeConfigStore::load_or_default(Some(cfg_path.clone())).unwrap();
+        let helper = phase_net::PeerId::random().to_string();
+        let order = vec![helper.clone(), THIS_DEVICE.to_string()];
+        let save = |order: Vec<String>| {
+            store.update(|cfg| {
+                cfg.cluster_gpu_order = order;
+                Ok(())
+            })
+        };
+        save(order.clone()).unwrap();
+        for bad in [
+            vec!["the laptop".to_string()],
+            vec![helper.clone(), helper],
+            vec![THIS_DEVICE.to_string(); 2],
+        ] {
+            assert!(save(bad).is_err());
+        }
+        let reloaded = NodeConfigStore::load_or_default(Some(cfg_path)).unwrap();
+        assert_eq!(reloaded.snapshot().cluster_gpu_order, order);
     }
 
     #[test]

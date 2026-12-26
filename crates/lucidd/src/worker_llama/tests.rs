@@ -3032,6 +3032,37 @@ async fn a_generation_counts_as_in_use_until_its_stream_ends_or_drops() {
     assert_eq!(alone.handle.generations_in_flight(cid), 0, "dropped");
 }
 
+/// A value left behind would keep the model from ever being repacked.
+#[tokio::test]
+async fn an_abandoned_load_no_longer_counts_as_loading() {
+    use crate::cluster::quorum::{test_support::cluster, PublicQuorumState};
+
+    let cid = "6767676767676767676767676767676767676767676767676767676767676767";
+    let alone = cluster(cid, 64, &[]);
+    alone.poll().await;
+    let SpawnPlan::Ready(plan) = alone.handle.spawn_plan(cid) else {
+        panic!("ready");
+    };
+    let state = || alone.handle.snapshot()[0].state;
+
+    let quorum = alone.handle.clone();
+    let load = tokio::spawn(async move {
+        quorum.report_loading(cid, plan.fingerprint());
+        let _report = QuorumLoadReport {
+            quorum: quorum.clone(),
+            model_cid: cid.to_string(),
+            fingerprint: plan.fingerprint(),
+        };
+        std::future::pending::<()>().await;
+    });
+    while state() != PublicQuorumState::Loading {
+        tokio::task::yield_now().await;
+    }
+    load.abort();
+    assert!(load.await.unwrap_err().is_cancelled());
+    assert_eq!(state(), PublicQuorumState::Ready);
+}
+
 /// An absolute stand-in llama-server path for command-building tests.
 /// `/opt/...` is not absolute on Windows, so Windows needs a drive path.
 fn test_llama_binary() -> &'static Path {
