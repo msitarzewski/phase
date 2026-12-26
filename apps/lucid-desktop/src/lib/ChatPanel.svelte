@@ -2737,6 +2737,7 @@
     preview: ToolArgsPreview,
     displayName: string,
     source: string,
+    neverAlways: boolean,
     isRemote = false,
   ): Promise<ToolApprovalDecision> {
     confirmingAlways = false;
@@ -2747,7 +2748,7 @@
         source,
         isRemote,
         preview,
-        neverAlways: isNeverAlwaysAllowTool(call.function.name),
+        neverAlways,
         resolve: (decision) => {
           confirmingAlways = false;
           pendingApproval = null;
@@ -3558,10 +3559,10 @@
           const turnIsLocal = reply.evidence?.route === "local";
           const routeAllowsTrust = routePermitsLocalTools(replyRoute);
           const safeAutoApprove = Boolean(spec && "safe_auto_approve" in spec && spec.safe_auto_approve);
+          const neverAlways = isNeverAlwaysAllowTool(call.function.name, spec);
           // A browser tool saved as Always before that was refused still asks.
           const savedAlways =
-            (toolsHub?.state.always_allowed_tools ?? []).includes(call.function.name) &&
-            !isNeverAlwaysAllowTool(call.function.name);
+            (toolsHub?.state.always_allowed_tools ?? []).includes(call.function.name) && !neverAlways;
           const autoApproved = routeAllowsTrust && !isCapabilityTool && (
             safeAutoApprove || savedAlways || sessionApprovedTools.has(call.function.name));
           /** The operator's answer on the card; null when none was shown. */
@@ -3573,7 +3574,7 @@
           if (!autoApproved && (!isCapabilityTool || spec)) {
             const approvalSource = turnIsLocal ? source : `${source} · Requested by Trusted Circle`;
             const preview = toolArgsPreview(call.function.arguments);
-            const decision = await requestToolApproval(call, preview, displayName, approvalSource, !turnIsLocal);
+            const decision = await requestToolApproval(call, preview, displayName, approvalSource, neverAlways, !turnIsLocal);
             if (decision !== "deny") {
               runArgs = JSON.parse(preview.json);
               approvalGrant = decision;

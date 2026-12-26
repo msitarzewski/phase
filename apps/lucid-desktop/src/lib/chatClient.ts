@@ -651,6 +651,8 @@ export interface ActiveToolSpec {
   display_name: string;
   source: string;
   safe_auto_approve: boolean;
+  /** Rust's answer, from the tool's original name: never offer "Always". */
+  never_always: boolean;
   definition: unknown;
 }
 
@@ -1046,9 +1048,11 @@ const NEVER_ALWAYS_TOOL_FRAGMENTS = ["navigate", "new_page", "evaluate_script"];
 
 /**
  * A browser navigation or page-script tool: allowed for one call or one chat,
- * never for every chat. MCP tools arrive as `mcp__<server>__<tool>`.
+ * never for every chat. MCP tools arrive as `mcp__<server>__<tool>`, where a
+ * long name is cut, so the tool's spec decides too when there is one.
  */
-export function isNeverAlwaysAllowTool(toolName: string): boolean {
+export function isNeverAlwaysAllowTool(toolName: string, spec?: object | null): boolean {
+  if (spec && "never_always" in spec && spec.never_always) return true;
   const name = toolName.toLowerCase().replaceAll("-", "_");
   const parts = name.split("__");
   return (

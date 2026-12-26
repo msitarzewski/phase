@@ -151,6 +151,16 @@ describe("isNeverAlwaysAllowTool", () => {
     }
   });
 
+  test("the tool's spec decides when its name was cut", () => {
+    const cut = `mcp__web__1a2b3c4d__browser_${"x".repeat(46)}`;
+    assert.equal(isNeverAlwaysAllowTool(cut), false);
+    assert.equal(isNeverAlwaysAllowTool(cut, { never_always: true }), true);
+    assert.equal(isNeverAlwaysAllowTool(cut, { never_always: false }), false);
+    // A spec never lifts the rule, and tools without one keep the name check.
+    assert.equal(isNeverAlwaysAllowTool("mcp__web__page_goto", { never_always: false }), true);
+    assert.equal(isNeverAlwaysAllowTool("mcp__web__page_goto", null), true);
+  });
+
   test("read-only and ordinary tools can still be allowed for every chat", () => {
     for (const name of [
       "web_search",
@@ -258,6 +268,7 @@ describe("tool search", () => {
     display_name: name,
     source,
     safe_auto_approve: false,
+    never_always: false,
     definition: {
       type: "function",
       function: { name, description, parameters: { type: "object", properties: { a: { type: "string", description: "x".repeat(300) } } } },
