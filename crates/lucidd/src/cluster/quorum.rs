@@ -31,7 +31,7 @@
 //!   plan without it, or the model waits. The worker unloads the old plan.
 //! - A helper joins while the model waits: replan, the model becomes ready.
 //! - A helper joins while the model is ready: nothing moves mid-session.
-//!   The model is repacked only once no generation is running on it, it has
+//!   The model is repacked only once it is not loading or generating, it has
 //!   been idle for [`IDLE_REPACK_AFTER`] and the new plan needs fewer
 //!   helpers or uses a GPU the operator ordered ahead, or when the operator
 //!   asks (`POST /api/lucid/cluster/rebalance`).
@@ -1110,6 +1110,8 @@ impl QuorumHandle {
         if let Some(entry) = self.lock().models.get_mut(model_cid) {
             if entry.loading == Some(fingerprint) {
                 entry.loading = None;
+                // A long load must not count as idle time.
+                entry.last_used = Instant::now();
             }
         }
         self.publish();
@@ -1409,10 +1411,11 @@ fn reevaluate(
                     || active.plan.slice_bytes != plan.slice_bytes
                     || (active.plan.local_slices == 0) != exclude_local
                     || !local_fits_active;
-                // Never idle while a generation is still streaming.
-                let idle = !in_flight.contains_key(cid)
-                    && now.duration_since(entry.last_used) >= IDLE_REPACK_AFTER;
-                let unused = !in_flight.contains_key(cid) && !entry.used;
+                // A better plan waits for a load or an answer to finish: the
+                // worker drops both when the plan changes under them.
+                let busy = in_flight.contains_key(cid) || entry.loading.is_some();
+                let idle = !busy && now.duration_since(entry.last_used) >= IDLE_REPACK_AFTER;
+                let unused = !busy && !entry.used;
                 let candidate = ready_plan(cid, plan);
                 let fewer = candidate
                     .as_ref()
@@ -1424,10 +1427,7 @@ fn reevaluate(
                 let prefers_another = candidate
                     .as_ref()
                     .is_some_and(|next| uses_a_preferred_gpu(gpu_order, active, next));
-                let reorder = entry.reorder
-                    && candidate.is_some()
-                    && !in_flight.contains_key(cid)
-                    && entry.loading.is_none();
+                let reorder = entry.reorder && !busy && candidate.is_some();
                 if !helpers_ok
                     || reshaped
                     || force

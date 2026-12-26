@@ -723,6 +723,81 @@ async fn a_saved_gpu_order_applies_to_an_unused_model_as_soon_as_the_helper_coun
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_long_load_is_not_replanned_for_a_preferred_gpu() {
+    let cluster = cluster(CID, 6, &[4, 4]);
+    let [first, second] = [cluster.helpers[0], cluster.helpers[1]];
+    let long_wait = IDLE_REPACK_AFTER + Duration::from_secs(1);
+    let offer = Behavior::Offer {
+        slices: 4,
+        serving: true,
+    };
+    cluster
+        .handle
+        .set_gpu_order(vec![second.to_string(), THIS_DEVICE.to_string()]);
+    cluster.transport.set(second, Behavior::Refuse);
+    cluster.poll().await;
+    cluster.poll().await;
+    let loading = ready_plan_of(&cluster);
+    assert_eq!(loading.helpers, [first]);
+
+    // No generation is waiting for this load (keep-warm, or started by hand).
+    cluster.handle.report_loading(CID, loading.fingerprint());
+    cluster.transport.set(second, offer);
+    cluster.poll().await;
+    cluster.poll().await;
+    tokio::time::advance(long_wait).await;
+    cluster.poll().await;
+    assert_eq!(ready_plan_of(&cluster).fingerprint(), loading.fingerprint());
+
+    // Just loaded is not idle, however long the load took.
+    cluster.handle.report_loaded(CID, loading.fingerprint());
+    cluster.poll().await;
+    assert_eq!(ready_plan_of(&cluster).fingerprint(), loading.fingerprint());
+    tokio::time::advance(long_wait).await;
+    cluster.poll().await;
+    let moved = ready_plan_of(&cluster);
+    assert_eq!(moved.helpers, [second]);
+
+    // Losing the helper replaces the plan even while it loads.
+    cluster.handle.report_loading(CID, moved.fingerprint());
+    cluster.handle.report_helpers_lost(&[second]);
+    let fallback = ready_plan_of(&cluster);
+    assert_eq!(fallback.helpers, [first]);
+
+    // So does a rebalance the operator asks for.
+    cluster.handle.report_loading(CID, fallback.fingerprint());
+    cluster.poll().await;
+    cluster.poll().await;
+    assert_eq!(ready_plan_of(&cluster).helpers, [first]);
+    cluster.engine.poll_everyone(true).await;
+    assert_eq!(ready_plan_of(&cluster).helpers, [second]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_first_load_is_not_replanned_when_a_preferred_helper_appears() {
+    let cluster = cluster(CID, 16, &[4]);
+    let helper = cluster.helpers[0];
+    cluster
+        .handle
+        .set_gpu_order(vec![helper.to_string(), THIS_DEVICE.to_string()]);
+    cluster.poll().await;
+    let local = ready_plan_of(&cluster);
+    assert!(!local.uses_helpers());
+
+    // Loading starts before the helper counts.
+    cluster.handle.report_loading(CID, local.fingerprint());
+    cluster.poll().await;
+    cluster.poll().await;
+    assert_eq!(ready_plan_of(&cluster).fingerprint(), local.fingerprint());
+    cluster.handle.report_loaded(CID, local.fingerprint());
+    cluster.poll().await;
+    assert_eq!(ready_plan_of(&cluster).fingerprint(), local.fingerprint());
+    tokio::time::advance(IDLE_REPACK_AFTER + Duration::from_secs(1)).await;
+    cluster.poll().await;
+    assert_eq!(ready_plan_of(&cluster).helpers, [helper]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_idle_spread_model_moves_back_to_a_preferred_gpu() {
     let cluster = cluster(CID, 16, &[8, 8]);
     let [plain, favourite] = [cluster.helpers[0], cluster.helpers[1]];
