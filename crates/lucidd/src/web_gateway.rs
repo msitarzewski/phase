@@ -3078,7 +3078,8 @@ fn is_pure_transform_followup(prompt: &str) -> bool {
         "explain that",
         "explain this",
     ];
-    if PHRASES.iter().any(|p| lower.contains(p)) {
+    // "What should I pack to go on a trip?" is a question of its own.
+    if !opens_with_question_word(&lower) && PHRASES.iter().any(|p| lower.contains(p)) {
         return true;
     }
     // Short acknowledgements / pleasantries or conversational clarifications with no question mark.
@@ -3189,12 +3190,7 @@ fn web_grounding_message_idx(messages: &[ChatMessage]) -> Option<usize> {
     }
     let has_prior_context = messages[..last_idx].iter().any(|m| m.role == "assistant");
     if has_prior_context && is_retry_search_followup(last) {
-        if let Some(prev_idx) = messages[..last_idx].iter().rposition(|m| {
-            m.role == "user"
-                && !m.content.trim().is_empty()
-                && !is_retry_search_followup(&m.content)
-                && !is_pure_transform_followup(&m.content)
-        }) {
+        if let Some(prev_idx) = prior_substantive_user_idx(messages, last_idx) {
             return Some(prev_idx);
         }
     }
@@ -3769,9 +3765,10 @@ fn has_verification_cue(lower: &str) -> bool {
         .any(|tok| matches!(tok, "verify" | "factcheck" | "corroborate"))
 }
 
-/// Whether the last message of `thread` only asks to check what was said:
-/// "verify these facts", "are you sure about Lima?". It says nothing that is new
-/// to the chat. "How do I verify that a PDF is signed?" is a question of its own.
+/// Whether the last message of `thread` only asks to check what was just said:
+/// "verify these facts", "are you sure about Lima?". It brings up nothing that
+/// the exchange before it does not mention. "How do I verify that a PDF is
+/// signed?" is a question of its own.
 fn is_verification_followup(thread: &[ChatMessage]) -> bool {
     let Some((last, earlier)) = thread.split_last() else {
         return false;
@@ -3786,9 +3783,10 @@ fn is_verification_followup(thread: &[ChatMessage]) -> bool {
         return false;
     }
     let topic = topic_words(trimmed);
+    let asked = earlier.iter().rposition(|m| m.role == "user").unwrap_or(0);
     topic.len() <= 3
         && topic.iter().all(|word| {
-            earlier
+            earlier[asked..]
                 .iter()
                 .any(|m| split_words(&m.content.to_lowercase()).any(|said| said == *word))
         })
@@ -3985,15 +3983,33 @@ fn find_prior_substantive_user(messages: &[ChatMessage], before_idx: usize) -> O
     prior_substantive_user_idx(messages, before_idx).map(|idx| messages[idx].content.trim())
 }
 
+/// The question that the last reply up to `before_idx` answers. Requests such as
+/// "make it shorter" or "check that" are passed over, but only while the reply
+/// still shares a word with that question and its answer: otherwise the chat has
+/// moved on, and the nearest message is the one it is about.
 fn prior_substantive_user_idx(messages: &[ChatMessage], before_idx: usize) -> Option<usize> {
-    (0..before_idx).rev().find(|&idx| {
-        let m = &messages[idx];
-        m.role == "user"
-            && !m.content.trim().is_empty()
-            && !is_retry_search_followup(&m.content)
+    let mut typed = (0..before_idx)
+        .rev()
+        .filter(|&idx| messages[idx].role == "user" && !messages[idx].content.trim().is_empty());
+    let nearest = typed.clone().next()?;
+    let question = typed.find(|&idx| {
+        !is_retry_search_followup(&messages[idx].content)
             && !is_verification_followup(&messages[..=idx])
-            && !is_pure_transform_followup(&m.content)
-    })
+            && !is_pure_transform_followup(&messages[idx].content)
+    })?;
+    if question == nearest {
+        return Some(question);
+    }
+    let reply = messages[..=before_idx]
+        .iter()
+        .rfind(|m| m.role == "assistant")
+        .map(|m| search_terms(&m.content))
+        .unwrap_or_default();
+    let same_subject = messages[question..nearest]
+        .iter()
+        .take_while(|m| m.role != "user" || m.content == messages[question].content)
+        .any(|m| !search_terms(&m.content).is_disjoint(&reply));
+    Some(if same_subject { question } else { nearest })
 }
 
 /// Resolves the concrete search queries, target subject keywords, and optional
@@ -6798,6 +6814,59 @@ mod tests {
             ("誰が作曲したの？", "誰がOrchidを作曲したか"),
         ] {
             assert!(accepted(answer, latest), "{latest:?} -> {answer:?}");
+        }
+    }
+
+    #[test]
+    fn web_gateway_reuses_an_earlier_question_only_while_the_chat_is_about_it() {
+        let thread = |said: &[&str]| {
+            let roles = ["user", "assistant"].into_iter().cycle();
+            roles
+                .zip(said)
+                .map(|(role, content)| ChatMessage {
+                    role: role.to_owned(),
+                    content: (*content).to_owned(),
+                })
+                .collect::<Vec<_>>()
+        };
+        let ups = ["Why are UPS trucks brown?", "UPS chose brown in 1916."];
+        let booking = ["My Tokyo booking code is TOKYO713", "Noted."];
+        // (the chat, the message a check or Verify is about)
+        for (said, about) in [
+            (
+                [ups, ["Make it shorter", "Brown hides dirt on UPS trucks."]],
+                0,
+            ),
+            ([ups, ["Are you sure about 1916?", "Yes, UPS did."]], 0),
+            (
+                [
+                    booking,
+                    ["Make it a poem about llamas", "Llamas roam Peru."],
+                ],
+                2,
+            ),
+            (
+                [
+                    booking,
+                    ["Can you verify the population of Peru?", "34 million."],
+                ],
+                2,
+            ),
+            (
+                [booking, ["What should I pack to go on a trip?", "Boots."]],
+                2,
+            ),
+        ] {
+            let mut chat = thread(&said.concat());
+            assert_eq!(web_question_idx(&chat, true), Some(about), "{said:?}");
+            for again in ["Check that", "Search again"] {
+                chat.truncate(4);
+                chat.push(ChatMessage {
+                    role: "user".into(),
+                    content: again.into(),
+                });
+                assert_eq!(web_question_idx(&chat, false), Some(about), "{said:?}");
+            }
         }
     }
 
