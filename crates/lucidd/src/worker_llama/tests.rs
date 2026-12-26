@@ -3375,7 +3375,7 @@ impl SliceSharingPair {
         connect(&coordinator_net, &helper_net).await;
         let helper_peer = *helper_net.local_peer_id();
 
-        // Layer tensors of uneven size with padding after each.
+        // Layer tensors of uneven size, one right after the other.
         let mut file = b"GGUF\x03\0\0\0".to_vec();
         let mut tensors = Vec::new();
         for layer in 0..SHARED_LAYERS {
@@ -3392,7 +3392,6 @@ impl SliceSharingPair {
                 fnv64_hex: None,
             });
             file.extend_from_slice(&bytes);
-            file.extend_from_slice(&[0_u8; 16]);
         }
         let model_cid = hex::encode(Sha256::digest(&file));
         let model_path = dir.path().join("model.gguf");
@@ -3827,27 +3826,26 @@ fn slice_spans_join_neighbours_and_respect_the_size_limit() {
             .map(|span| rpc_peers::span_range(span))
             .collect::<Vec<_>>()
     };
-    // Out of order, one gap of padding, one large gap.
+    // Out of order, two that touch, one far away.
     let tensors = vec![
         tensor(20 * MIB, MIB),
         tensor(0, 2 * MIB),
-        tensor(2 * MIB + 16, 2 * MIB),
+        tensor(2 * MIB, 2 * MIB),
     ];
     assert_eq!(
         ranges(tensors.clone(), u64::MAX),
-        vec![(0, 4 * MIB + 16), (20 * MIB, 21 * MIB)]
+        vec![(0, 4 * MIB), (20 * MIB, 21 * MIB)]
     );
     assert_eq!(
         ranges(tensors, 3 * MIB),
-        vec![
-            (0, 2 * MIB),
-            (2 * MIB + 16, 4 * MIB + 16),
-            (20 * MIB, 21 * MIB)
-        ]
+        vec![(0, 2 * MIB), (2 * MIB, 4 * MIB), (20 * MIB, 21 * MIB)]
     );
-    // Padding only: a tensor of another layer, however small, ends the range.
-    let apart = |gap| ranges(vec![tensor(0, MIB), tensor(MIB + gap, MIB)], u64::MAX).len();
-    assert_eq!((apart(0), apart(31), apart(32)), (1, 1, 2));
+    // A model aligned to 16 bytes can keep a tensor of another layer in the
+    // smallest gap, so no gap is ever part of a range.
+    assert_eq!(
+        ranges(vec![tensor(0, 102_400), tensor(102_416, 102_400)], u64::MAX),
+        vec![(0, 102_400), (102_416, 204_816)]
+    );
     // A tensor over the limit still travels, alone.
     assert_eq!(
         ranges(vec![tensor(8, 9 * MIB)], MIB),

@@ -300,10 +300,6 @@ impl RpcTrafficTracker {
 /// being loaded across helpers. The range length follows as a little-endian
 /// `u64`; content requests carry no metadata at all.
 const SLICE_REQUEST_TAG: &[u8] = b"lucid-slice/1\0";
-/// Tensors closer together than this travel in one range. GGUF starts every
-/// tensor on a 32-byte boundary, so a shorter gap is padding: no other tensor,
-/// however small, fits in it.
-const SLICE_SPAN_MAX_GAP_BYTES: u64 = 31;
 /// How often a running transfer re-checks that its helper is still allowed.
 const SLICE_RECHECK_CHUNKS: u32 = 256;
 
@@ -320,7 +316,8 @@ fn slice_request_len(metadata: &[u8]) -> Option<u64> {
 }
 
 /// Group `tensors` by position into runs one range request can cover, each at
-/// most `max_bytes` long unless a single tensor is larger.
+/// most `max_bytes` long unless a single tensor is larger. Only tensors that
+/// touch share a run: a gap can hold a tensor of another layer.
 pub(crate) fn slice_spans(
     mut tensors: Vec<SliceTensorEntry>,
     max_bytes: u64,
@@ -331,8 +328,7 @@ pub(crate) fn slice_spans(
         let end = tensor.offset.saturating_add(tensor.size);
         match spans.last_mut() {
             Some(span)
-                if tensor.offset <= span_range(span).1.saturating_add(SLICE_SPAN_MAX_GAP_BYTES)
-                    && end - span_range(span).0 <= max_bytes =>
+                if tensor.offset <= span_range(span).1 && end - span_range(span).0 <= max_bytes =>
             {
                 span.push(tensor);
             }

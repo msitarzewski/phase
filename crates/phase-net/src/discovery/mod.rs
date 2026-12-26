@@ -2944,23 +2944,17 @@ impl Discovery {
             }
         }
 
-        // `libp2p_stream::Control::open_stream` takes `&mut self`; a private
-        // clone per open keeps a dead peer's stalled dial from blocking
-        // negotiation with every other peer (a shared lock did, for up to the
-        // full negotiation timeout).
-        let mut control = self.job_relay_stream_control.clone();
         let mut stream = tokio::select! {
             _ = async { let _ = shutdown_rx.wait_for(|stopped| *stopped).await; } => {
                 return Err(anyhow!("Discovery driver shut down"));
             }
             stream = tokio::time::timeout_at(
                 negotiation_deadline,
-                control.open_stream(peer, StreamProtocol::new(JOB_RELAY_STREAM_PROTOCOL)),
+                open_outbound_stream(&self.job_relay_stream_control, peer, JOB_RELAY_STREAM_PROTOCOL),
             ) => stream,
         }
         .map_err(|_| anyhow!("live relay negotiation timed out"))?
         .map_err(|e| anyhow!("open live relay stream to {peer}: {e}"))?;
-        drop(control);
 
         tokio::select! {
             _ = async { let _ = shutdown_rx.wait_for(|stopped| *stopped).await; } => {
@@ -3031,15 +3025,13 @@ impl Discovery {
         let idle_timeout = Duration::from_millis(request.idle_timeout_ms);
         let negotiation_deadline = outbound_stream_negotiation_deadline(deadline);
 
-        let mut control = self.job_relay_stream_control.clone();
         let mut stream = tokio::time::timeout_at(
             negotiation_deadline,
-            control.open_stream(peer, StreamProtocol::new(BLOB_STREAM_PROTOCOL)),
+            open_outbound_stream(&self.job_relay_stream_control, peer, BLOB_STREAM_PROTOCOL),
         )
         .await
         .map_err(|_| anyhow!("blob stream negotiation timed out"))?
         .map_err(|error| anyhow!("open blob stream to {peer}: {error}"))?;
-        drop(control);
 
         tokio::time::timeout_at(
             negotiation_deadline,
@@ -3112,15 +3104,13 @@ impl Discovery {
         let idle_timeout = Duration::from_millis(request.idle_timeout_ms);
         let negotiation_deadline = outbound_stream_negotiation_deadline(deadline);
 
-        let mut control = self.job_relay_stream_control.clone();
         let mut stream = tokio::time::timeout_at(
             negotiation_deadline,
-            control.open_stream(peer, StreamProtocol::new(SHARD_STAGE_PROTOCOL)),
+            open_outbound_stream(&self.job_relay_stream_control, peer, SHARD_STAGE_PROTOCOL),
         )
         .await
         .map_err(|_| anyhow!("shard stage negotiation timed out"))?
         .map_err(|error| anyhow!("open shard stage stream to {peer}: {error}"))?;
-        drop(control);
 
         tokio::time::timeout_at(
             negotiation_deadline,
@@ -3206,15 +3196,13 @@ impl Discovery {
         let negotiation_deadline =
             tokio::time::Instant::now() + OUTBOUND_STREAM_NEGOTIATION_TIMEOUT;
 
-        let mut control = self.job_relay_stream_control.clone();
         let mut stream = tokio::time::timeout_at(
             negotiation_deadline,
-            control.open_stream(peer, StreamProtocol::new(protocol)),
+            open_outbound_stream(&self.job_relay_stream_control, peer, protocol),
         )
         .await
         .map_err(|_| anyhow!("shard rpc negotiation timed out"))?
         .map_err(|error| anyhow!("open shard rpc stream to {peer}: {error}"))?;
-        drop(control);
 
         tokio::time::timeout_at(
             negotiation_deadline,
@@ -3271,15 +3259,17 @@ impl Discovery {
             .map_err(|_| anyhow!("outbound capacity offer request limit reached"))?;
         let deadline = tokio::time::Instant::now() + CAPACITY_OFFER_REQUEST_TIMEOUT;
 
-        let mut control = self.job_relay_stream_control.clone();
         let mut stream = tokio::time::timeout_at(
             deadline,
-            control.open_stream(peer, StreamProtocol::new(CAPACITY_OFFER_PROTOCOL)),
+            open_outbound_stream(
+                &self.job_relay_stream_control,
+                peer,
+                CAPACITY_OFFER_PROTOCOL,
+            ),
         )
         .await
         .map_err(|_| anyhow!("capacity offer negotiation timed out"))?
         .map_err(|error| anyhow!("open capacity offer stream to {peer}: {error}"))?;
-        drop(control);
 
         tokio::time::timeout_at(
             deadline,
@@ -3334,9 +3324,7 @@ impl Discovery {
                     .map_err(|_| anyhow!("Discovery driver shut down"))?;
                 rx.await.context("Discovery driver dropped reply")??;
             }
-            self.job_relay_stream_control
-                .clone()
-                .open_stream(peer, StreamProtocol::new(PAIR_PROTOCOL))
+            open_outbound_stream(&self.job_relay_stream_control, peer, PAIR_PROTOCOL)
                 .await
                 .with_context(|| format!("open pairing stream to {peer}"))
         })
@@ -3412,15 +3400,13 @@ impl Discovery {
             .map_err(|_| anyhow!("outbound shard hydrate request limit reached"))?;
         let deadline = tokio::time::Instant::now() + SHARD_HYDRATE_REQUEST_TIMEOUT;
 
-        let mut control = self.job_relay_stream_control.clone();
         let mut stream = tokio::time::timeout_at(
             deadline,
-            control.open_stream(peer, StreamProtocol::new(SHARD_HYDRATE_PROTOCOL)),
+            open_outbound_stream(&self.job_relay_stream_control, peer, SHARD_HYDRATE_PROTOCOL),
         )
         .await
         .map_err(|_| anyhow!("shard hydrate negotiation timed out"))?
         .map_err(|error| anyhow!("open shard hydrate stream to {peer}: {error}"))?;
-        drop(control);
 
         tokio::time::timeout_at(
             deadline,
@@ -3520,6 +3506,34 @@ const SHARD_STAGE_RESPONSE_WIRE_MAX_BYTES: usize =
 /// protocol's valid 250 ms minimum unusable under bounded CPU load.
 const OUTBOUND_STREAM_NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
 const BLOB_STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a request for a new stream may go unanswered before it is repeated.
+const OUTBOUND_STREAM_REPEAT_AFTER: Duration = Duration::from_millis(500);
+
+/// Opens a stream to `peer`, dialing it first if needed.
+///
+/// `libp2p-stream` queues a request for a peer it does not count as connected
+/// until the next connection to it is set up. A request made after that point
+/// and before the connection is announced waits for a connection that never
+/// comes, although the peer is connected. Repeating it reaches the connection.
+///
+/// `Control::open_stream` takes `&mut self`; a private clone per request keeps
+/// a dead peer's stalled dial from blocking negotiation with every other peer.
+async fn open_outbound_stream(
+    control: &libp2p_stream::Control,
+    peer: PeerId,
+    protocol: &'static str,
+) -> std::result::Result<libp2p::Stream, libp2p_stream::OpenStreamError> {
+    let protocol = StreamProtocol::new(protocol);
+    let (mut control, mut repeat) = (control.clone(), control.clone());
+    tokio::select! {
+        biased;
+        opened = control.open_stream(peer, protocol.clone()) => opened,
+        opened = async {
+            tokio::time::sleep(OUTBOUND_STREAM_REPEAT_AFTER).await;
+            repeat.open_stream(peer, protocol.clone()).await
+        } => opened,
+    }
+}
 
 fn outbound_stream_negotiation_deadline(
     total_deadline: tokio::time::Instant,
