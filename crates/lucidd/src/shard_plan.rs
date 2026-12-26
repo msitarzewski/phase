@@ -347,7 +347,20 @@ pub fn plan_slice_quorum(
         helpers,
         spread_mode,
         false,
+        &[],
     )
+}
+
+/// Position of `device` (a PeerId or [`THIS_DEVICE`]) in the operator's GPU
+/// order. Helpers that are not listed come last; this device comes first.
+///
+/// [`THIS_DEVICE`]: crate::node_config::THIS_DEVICE
+pub(crate) fn gpu_order_rank(gpu_order: &[String], device: &str) -> usize {
+    match gpu_order.iter().position(|listed| listed == device) {
+        Some(position) => position + 1,
+        None if device == crate::node_config::THIS_DEVICE => 0,
+        None => usize::MAX,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -361,6 +374,7 @@ pub fn plan_slice_quorum_with_options(
     helpers: &[HelperSliceOffer],
     spread_mode: crate::node_config::ClusterSpreadMode,
     exclude_local: bool,
+    gpu_order: &[String],
 ) -> Result<SliceQuorumPlan> {
     let model = spec.shard_spec();
     if model.model_cid_hex.len() != 64
@@ -436,8 +450,13 @@ pub fn plan_slice_quorum_with_options(
         plan_fingerprint: [0; 32],
     };
     if plan.state == QuorumState::Ready {
+        // The operator's order first, then the most room.
+        let rank = |helper: &HelperSliceOffer| gpu_order_rank(gpu_order, &helper.peer_id);
         eligible.sort_unstable_by(|(a, first), (b, second)| {
-            b.cmp(a).then_with(|| first.peer_id.cmp(&second.peer_id))
+            rank(first)
+                .cmp(&rank(second))
+                .then_with(|| b.cmp(a))
+                .then_with(|| first.peer_id.cmp(&second.peer_id))
         });
         let mut next_slice = 0;
         let mut assign = |peer_id, slices, backend: &str, overhead| -> Result<()> {
@@ -657,6 +676,14 @@ pub fn plan_slice_quorum_with_options(
                 layout.coordinator_overhead_bytes,
             )?;
         } else {
+            // Helpers ordered ahead of this device fill up first, but never
+            // take its last slice: the output head needs one here.
+            let local_rank = gpu_order_rank(gpu_order, crate::node_config::THIS_DEVICE);
+            let ahead: u32 = eligible
+                .iter()
+                .filter(|(_, helper)| rank(helper) < local_rank)
+                .fold(0, |sum, (slices, _)| sum.saturating_add(*slices));
+            let local_slices = local_slices.min(n - ahead.min(n - 1));
             let mut remaining = n - local_slices;
             for (available, helper) in eligible {
                 if remaining == 0 {
@@ -666,6 +693,7 @@ pub fn plan_slice_quorum_with_options(
                 assign(Some(helper.peer_id.clone()), slices, &helper.backend, 0)?;
                 remaining -= slices;
             }
+            plan.local_slices = local_slices;
             assign(
                 None,
                 local_slices,
@@ -3718,6 +3746,82 @@ mod tests {
         assert_eq!(ready.assignments[1].estimated_bytes, local_bytes(6, layout));
         helpers.reverse();
         assert_eq!(ready, plan(&helpers));
+    }
+
+    #[test]
+    fn a_gpu_order_fills_devices_first_to_last_and_keeps_the_last_slice_here() {
+        use crate::node_config::{ClusterSpreadMode, THIS_DEVICE};
+
+        let filled = |order: &[&str], needed: u32, exclude_local: bool| {
+            let model = slice_model(40, 200 * MIB);
+            let layout = slice_layout(&model, 8_192, false, Some(needed)).unwrap();
+            let helpers = [
+                offer("imac", 2, layout),
+                offer("m1max", 3, layout),
+                offer("rtx", 2, layout),
+            ];
+            let order: Vec<String> = order.iter().map(|id| id.to_string()).collect();
+            let plan = plan_slice_quorum_with_options(
+                &model,
+                8_192,
+                false,
+                Some(needed),
+                local_bytes(3, layout),
+                "metal",
+                &helpers,
+                ClusterSpreadMode::LocalFirst,
+                exclude_local,
+                &order,
+            )
+            .unwrap();
+            assert_eq!(plan.state, QuorumState::Ready);
+            let last = plan.assignments.last().unwrap();
+            assert_eq!(
+                (last.peer_id.as_deref(), last.slices),
+                (None, plan.local_slices)
+            );
+            plan.assignments
+                .iter()
+                .map(|device| {
+                    let id = device.peer_id.clone();
+                    (id.unwrap_or_else(|| THIS_DEVICE.into()), device.slices)
+                })
+                .collect::<Vec<_>>()
+        };
+        let gives = |expected: &[(&str, u32)]| {
+            expected
+                .iter()
+                .map(|(id, slices)| (id.to_string(), *slices))
+                .collect::<Vec<_>>()
+        };
+
+        let order = ["rtx", THIS_DEVICE, "m1max", "imac"];
+        assert_eq!(filled(&order, 2, false), gives(&[("rtx", 1), ("local", 1)]));
+        assert_eq!(filled(&order, 5, false), gives(&[("rtx", 2), ("local", 3)]));
+        assert_eq!(
+            filled(&order, 7, false),
+            gives(&[("rtx", 2), ("m1max", 2), ("local", 3)])
+        );
+        assert_eq!(
+            filled(&order, 10, false),
+            gives(&[("rtx", 2), ("m1max", 3), ("imac", 2), ("local", 3)])
+        );
+        // Last in the order, this device still keeps the output head's slice.
+        assert_eq!(
+            filled(&["imac", "rtx", "m1max", THIS_DEVICE], 5, false),
+            gives(&[("imac", 2), ("rtx", 2), ("local", 1)])
+        );
+        // Unlisted: this device goes first, helpers after the listed ones.
+        assert_eq!(
+            filled(&["imac"], 7, false),
+            gives(&[("imac", 2), ("m1max", 2), ("local", 3)])
+        );
+        // Without an order: this device, then the helper with the most room.
+        assert_eq!(filled(&[], 5, false), gives(&[("m1max", 2), ("local", 3)]));
+        assert_eq!(
+            filled(&order, 4, true),
+            gives(&[("rtx", 2), ("m1max", 2), ("local", 0)])
+        );
     }
 
     #[test]
