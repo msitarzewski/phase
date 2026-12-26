@@ -40,7 +40,7 @@ description: Get LUCID for Mac, Windows, or Linux in under a minute. Signed inst
     <div class="card">
       <span class="glyph" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3.75 6A2.25 2.25 0 0 1 6 3.75h2.25A2.25 2.25 0 0 1 10.5 6v2.25a2.25 2.25 0 0 1-2.25 2.25H6a2.25 2.25 0 0 1-2.25-2.25V6ZM3.75 15.75A2.25 2.25 0 0 1 6 13.5h2.25a2.25 2.25 0 0 1 2.25 2.25V18a2.25 2.25 0 0 1-2.25 2.25H6A2.25 2.25 0 0 1 3.75 18v-2.25ZM13.5 6a2.25 2.25 0 0 1 2.25-2.25H18A2.25 2.25 0 0 1 20.25 6v2.25A2.25 2.25 0 0 1 18 10.5h-2.25a2.25 2.25 0 0 1-2.25-2.25V6ZM13.5 15.75a2.25 2.25 0 0 1 2.25-2.25H18a2.25 2.25 0 0 1 2.25 2.25V18A2.25 2.25 0 0 1 18 20.25h-2.25A2.25 2.25 0 0 1 13.5 18v-2.25Z"/></svg></span>
       <h3>Windows <span class="pill ok">Desktop + CLI</span></h3>
-      <p>Download the signed <code>LUCID-setup.exe</code> installer—it installs cleanly for your user account with no administrator password needed, and supports NVIDIA, AMD, and Intel graphics automatically.</p>
+      <p>Download the signed <code>LUCID-0.3.10-x86_64-pc-windows-msvc-setup.exe</code> installer—it installs cleanly for your user account with no administrator password needed, and supports NVIDIA, AMD, and Intel graphics automatically.</p>
       <p><a href="help/install.html#windows-x86_64">Windows &amp; PowerShell instructions →</a></p>
     </div>
 
@@ -79,13 +79,13 @@ description: Get LUCID for Mac, Windows, or Linux in under a minute. Signed inst
     <p class="release-meta">Published GitHub Release (Apple-notarized Apple Silicon &amp; Intel Mac · Microsoft-signed Windows · Linux) · December 2026</p>
     <p>Split models load over your own network, you choose which GPUs fill up first, tools stay out of the way until a chat needs them, and Linux builds start on Debian 12 and Ubuntu 22.04:</p>
     <ul class="list">
-      <li><strong>Split models load from your own computer:</strong> When you run a model across several computers on your network, each helper now gets its part from the computer that has the model, not from the internet. A helper can read only its own part, only while the model loads, and every piece is checked before it is used.</li>
-      <li><strong>Choose the GPU order:</strong> Drag your computers and their GPUs into the order you want in Settings. LUCID fills them from the top, and moves a loaded model only while it is idle.</li>
-      <li><strong>Tools only when needed:</strong> With many MCP tools connected, a chat starts with a short list and the model looks up the rest, so local models start answering sooner. An “Always allow” now belongs to exactly one tool of one server.</li>
+      <li><strong>Split models load from your own computer:</strong> When you run a model across several computers on your network, each helper now gets its part from the computer that has the model. Only a helper that cannot do that still downloads its part from the internet. A helper can read only its own part, only while the model loads, and every piece is checked before it is used.</li>
+      <li><strong>Choose the GPU order:</strong> Drag your computers into the order you want in Settings. With Fill in Order, LUCID fills their GPUs from the top. To follow a new order, it moves a loaded model only between answers.</li>
+      <li><strong>Tools only when needed:</strong> With many MCP tools connected, a chat can start with a short list, and the model looks up the rest when it needs it. An “Always allow” now belongs to exactly one tool of one server.</li>
       <li><strong>Faster edits:</strong> Models split across computers draft text that repeats, such as a file you asked to change, instead of writing it word by word.</li>
-      <li><strong>Better web answers:</strong> A follow-up question such as “who are the members?” is searched with its subject, both steps of a web answer stay with one provider, and Verify knows what the question was about. Chats now know what LUCID is and where they run.</li>
+      <li><strong>Better web answers:</strong> With Web on, a follow-up question such as “who are the members?” can be searched with its subject, both steps of a web answer stay with one provider, and Verify knows what the question was about. Chats now know what LUCID is and where they run.</li>
       <li><strong>Older Linux:</strong> <code>lucidd</code> and the Desktop app start on Debian 12, Ubuntu 22.04, and newer.</li>
-      <li><strong>Fixes:</strong> The thermal limit stays off after you turn it off, a model larger than your computer's memory is no longer offered to others, a busy helper says so, graphics cards are counted correctly on Windows, and Windows computers can help run split models.</li>
+      <li><strong>Fixes:</strong> The thermal limit stays off after you turn it off, a Mac that runs models on its own no longer offers one that is larger than its memory, a busy helper says so, graphics cards are counted correctly on Windows, and Windows computers can help run split models.</li>
     </ul>
   </article>
 

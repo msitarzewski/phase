@@ -75,10 +75,10 @@ Useful `install-lucid.ps1` flags:
 Download the `.deb` package for your architecture (`amd64` or `arm64`) from [GitHub Releases](https://github.com/msitarzewski/phase/releases) and install it with `apt` so WebKitGTK and GTK 3 dependencies (`libwebkit2gtk-4.1-0`, `libgtk-3-0`) are resolved automatically:
 
 ```bash
-sudo apt install ./LUCID_0.3.0_amd64.deb
+sudo apt install ./LUCID_0.3.10_amd64.deb
 ```
 
-On `aarch64` / ARM64 systems, install `LUCID_0.3.0_arm64.deb`.
+On `aarch64` / ARM64 systems, install `LUCID_0.3.10_arm64.deb`.
 
 ### Linux CLI installer (`x86_64` & `aarch64`)
 
@@ -149,8 +149,8 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
 On Windows PowerShell:
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\LUCID-0.3.0-x86_64-pc-windows-msvc-setup.exe
-Get-AuthenticodeSignature -LiteralPath .\LUCID-0.3.0-x86_64-pc-windows-msvc-setup.exe
+Get-FileHash -Algorithm SHA256 .\LUCID-0.3.10-x86_64-pc-windows-msvc-setup.exe
+Get-AuthenticodeSignature -LiteralPath .\LUCID-0.3.10-x86_64-pc-windows-msvc-setup.exe
 ```
 
 ## Build from source
