@@ -120,6 +120,27 @@ const LLAMA_SERVER_HARDENING_ARGS: [&str; 5] = [
     "--no-slots",
 ];
 
+/// Draft-free speculative decoding for chat models split over RPC. Every
+/// decode step pays network round trips there, so verifying a run of tokens
+/// copied from earlier in the same request in one step saves most of them.
+///
+/// Only `ngram-simple` is safe here: it searches the current request's own
+/// tokens. `ngram-mod` (also what `--spec-default` selects) keeps one pool for
+/// the life of the server, so a repeated prompt generates measurably faster
+/// for a second user: the timing side channel that `--no-cache-prompt` closes.
+///
+/// A draft starts only after 24 matching tokens (upstream default 12). With
+/// 12, output that repeats a shape but not its values (JSON records) drafts
+/// mostly wrong tokens, and hybrid models then pay to restore state.
+const RPC_NGRAM_DRAFT_ARGS: [&str; 6] = [
+    "--spec-type",
+    "ngram-simple",
+    "--spec-ngram-simple-size-n",
+    "24",
+    "--spec-ngram-simple-size-m",
+    "48",
+];
+
 /// Bounded wait for a killed supervisor to reap its child and release the
 /// port before the slot is reused. Kill + reap is normally milliseconds.
 const SUPERVISOR_STOP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -2911,6 +2932,9 @@ fn llama_server_command(
         cmd.arg("--split-mode").arg("layer");
         if let Some(split) = tensor_split {
             cmd.arg("--tensor-split").arg(split.trim());
+        }
+        if !embeddings {
+            cmd.args(RPC_NGRAM_DRAFT_ARGS);
         }
     }
     // Capture stdout/stderr so the supervisor can drain them (otherwise
