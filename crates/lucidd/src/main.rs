@@ -3242,6 +3242,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .is_some_and(|queue| workload.public_cluster_idle(queue))
                 }
             }),
+            in_use_by_other: Arc::new({
+                let workload = rpc_workload_gate.clone();
+                move |caller| workload.in_use_by_other(caller)
+            }),
             rpc_runtime_sha256: managed_rpc_sha256.clone(),
             device_metadata: probed_device_metadata(cached_probe.clone()),
         };
@@ -3263,6 +3267,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 policy.clone(),
                 node_config_store.clone(),
                 hydration_engine,
+                rpc_workload_gate.clone(),
             ),
         ))?;
     }

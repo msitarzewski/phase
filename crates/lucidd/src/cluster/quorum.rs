@@ -126,6 +126,8 @@ pub enum HelperStatus {
     Stale,
     /// Answered, but refused (cluster mode off, paused, not enrolled).
     Refused,
+    /// Working, but another computer's model is loaded on it.
+    InUse,
     /// Runs a LUCID or runtime version this coordinator cannot plan with.
     UpdateRequired,
 }
@@ -667,7 +669,7 @@ impl QuorumHandle {
                 Some(_) => SpawnPlan::NotReady(format!(
                     "{QUORUM_REFUSAL_PREFIX}: this model's slice plan is being replaced"
                 )),
-                None => SpawnPlan::NotReady(refusal_reason(entry)),
+                None => SpawnPlan::NotReady(refusal_reason(entry, &state.helpers)),
             },
             None => SpawnPlan::NotReady(format!(
                 "{QUORUM_REFUSAL_PREFIX}: this model's slice quorum is still being evaluated"
@@ -1083,9 +1085,17 @@ impl QuorumHandle {
     /// A load with plan `fingerprint` failed because helpers did not attach
     /// after offering capacity. `failed` are the helpers whose own tunnels
     /// failed: they are excluded and the model is replanned without them.
-    /// With nobody to blame, the model instead waits [`LOAD_RETRY_BACKOFF`]
-    /// before its plan is tried again.
-    pub fn report_load_failed(&self, model_cid: &str, fingerprint: [u8; 32], failed: &[PeerId]) {
+    /// `in_use` are helpers that turned out to be busy with another
+    /// computer's model: they stop counting until they offer capacity again.
+    /// With neither, the model instead waits [`LOAD_RETRY_BACKOFF`] before its
+    /// plan is tried again.
+    pub fn report_load_failed(
+        &self,
+        model_cid: &str,
+        fingerprint: [u8; 32],
+        failed: &[PeerId],
+        in_use: &[PeerId],
+    ) {
         let now = Instant::now();
         let now_ms = self.now_ms();
         {
@@ -1094,13 +1104,16 @@ impl QuorumHandle {
                 if failed.contains(&helper.peer) {
                     helper.excluded_until = Some(now + LOAD_FAILURE_EXCLUSION);
                     helper.drop_now(HelperStatus::Stale);
+                } else if in_use.contains(&helper.peer) {
+                    helper.offer = None;
+                    helper.drop_now(HelperStatus::InUse);
                 }
             }
             if let Some(entry) = state.models.get_mut(model_cid) {
                 if entry.loading == Some(fingerprint) {
                     entry.loading = None;
                 }
-                if failed.is_empty() {
+                if failed.is_empty() && in_use.is_empty() {
                     entry.retry_after = Some(now + LOAD_RETRY_BACKOFF);
                 }
             }
@@ -1157,17 +1170,29 @@ fn active_plan_holds(
         })
 }
 
-fn refusal_reason(entry: &ModelEntry) -> String {
+/// Why `entry` cannot load. May reach a remote requester, so it never names a
+/// helper.
+fn refusal_reason(entry: &ModelEntry, helpers: &[HelperRecord]) -> String {
     match &entry.candidate {
         Ok(plan) => match &plan.state {
             QuorumState::Ready => {
                 format!("{QUORUM_REFUSAL_PREFIX}: this model's slice plan is being replaced")
             }
-            QuorumState::Waiting { .. } => format!(
-                "{QUORUM_REFUSAL_PREFIX}: {}/{} slices online",
-                plan.online_slices.min(plan.required_slices),
-                plan.required_slices
-            ),
+            QuorumState::Waiting { .. } => {
+                let in_use = helpers
+                    .iter()
+                    .any(|helper| helper.status == HelperStatus::InUse);
+                format!(
+                    "{QUORUM_REFUSAL_PREFIX}: {}/{} slices online{}",
+                    plan.online_slices.min(plan.required_slices),
+                    plan.required_slices,
+                    if in_use {
+                        "; a helper is in use by another computer"
+                    } else {
+                        ""
+                    }
+                )
+            }
             QuorumState::Blocked { reason } => format!("{QUORUM_REFUSAL_PREFIX}: {reason}"),
         },
         Err(reason) => format!("{QUORUM_REFUSAL_PREFIX}: {reason}"),
@@ -1224,7 +1249,7 @@ fn model_view(
         (None, Some(plan)) => plan.online_slices.min(plan.required_slices),
         (None, None) => 0,
     };
-    let helpers = state
+    let helpers: Vec<HelperQuorumView> = state
         .helpers
         .iter()
         .enumerate()
@@ -1284,10 +1309,21 @@ fn model_view(
         (Some(_), _) => (PublicQuorumState::Ready, None),
         (None, Ok(plan)) => match &plan.state {
             QuorumState::Blocked { reason } => (PublicQuorumState::Blocked, Some(reason.clone())),
-            QuorumState::Waiting { missing_slices } => (
-                PublicQuorumState::Waiting,
-                Some(format!("waiting for {missing_slices} more slices")),
-            ),
+            QuorumState::Waiting { missing_slices } => {
+                let in_use = helpers
+                    .iter()
+                    .filter(|helper| helper.status == HelperStatus::InUse)
+                    .map(|helper| helper.label.as_str())
+                    .collect::<Vec<_>>();
+                let mut reason = format!("waiting for {missing_slices} more slices");
+                if !in_use.is_empty() {
+                    reason.push_str(&format!(
+                        "; in use by another computer: {}",
+                        in_use.join(", ")
+                    ));
+                }
+                (PublicQuorumState::Waiting, Some(reason))
+            }
             QuorumState::Ready => (PublicQuorumState::Waiting, None),
         },
         (None, Err(reason)) => (PublicQuorumState::Blocked, Some(reason.clone())),
@@ -1751,9 +1787,17 @@ impl QuorumEngine {
                     }
                 }
                 record_peer_metadata(&mut state.peer_metadata, peer, &outcome);
-                if let Some(helper) = state.helpers.iter_mut().find(|h| h.peer == peer) {
-                    helper.last_polled = Some(polled_at);
-                    apply_outcome(helper, outcome);
+                let status = state
+                    .helpers
+                    .iter_mut()
+                    .find(|h| h.peer == peer)
+                    .map(|helper| {
+                        helper.last_polled = Some(polled_at);
+                        apply_outcome(helper, outcome);
+                        helper.status
+                    });
+                if status == Some(HelperStatus::Stale) {
+                    forget_in_use(&mut state.peer_metadata, &peer);
                 }
             }
             for (peer, outcome) in candidate_outcomes {
@@ -1981,6 +2025,17 @@ fn record_peer_metadata(
     }
 }
 
+/// A helper that stopped answering may be free by now: drop what it said about
+/// being in use, and keep its name and hardware.
+fn forget_in_use(table: &mut BTreeMap<String, PeerClusterMetadata>, peer: &PeerId) {
+    if let Some(meta) = table.get_mut(&peer.to_string()) {
+        if meta.refusal_reason.as_deref() == Some(crate::shard_worker::SHARD_RPC_IN_USE) {
+            meta.status = "stale".to_string();
+            meta.refusal_reason = None;
+        }
+    }
+}
+
 fn apply_outcome(helper: &mut HelperRecord, outcome: PollOutcome) {
     match outcome {
         PollOutcome::Offer(offer, _) if !single_gpu_offer(&offer) => {
@@ -2016,10 +2071,14 @@ fn apply_outcome(helper: &mut HelperRecord, outcome: PollOutcome) {
             helper.offer = Some(*offer);
             helper.drop_now(HelperStatus::Stale);
         }
-        PollOutcome::Refused(_) => {
+        PollOutcome::Refused(reason) => {
             helper.offer = None;
             helper.clear_rtt();
-            helper.drop_now(HelperStatus::Refused);
+            helper.drop_now(if reason == crate::shard_worker::SHARD_RPC_IN_USE {
+                HelperStatus::InUse
+            } else {
+                HelperStatus::Refused
+            });
         }
         PollOutcome::UpdateRequired => {
             helper.offer = None;

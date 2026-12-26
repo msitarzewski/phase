@@ -377,6 +377,25 @@ fn terminal_error_and_missing_final_are_http_failures() {
 }
 
 #[test]
+fn chat_errors_say_whether_a_helper_is_in_use_or_did_not_connect() {
+    use crate::worker_llama::{HELPER_IN_USE_REFUSAL, HELPER_NOT_CONNECTED_REFUSAL};
+    let shown = |detail: &str| {
+        // The same load can fail here or on the computer that serves the chat.
+        let local = RouterError::Worker(WorkerError::Other(detail.to_string()));
+        let remote = RouterError::Relay(format!("worker error: {detail}"));
+        let message = public_dispatch_error(&local);
+        assert_eq!(message, public_dispatch_error(&remote));
+        message
+    };
+    assert!(shown(HELPER_IN_USE_REFUSAL).contains("in use by another computer"));
+    assert!(shown(HELPER_NOT_CONNECTED_REFUSAL).contains("did not attach in time"));
+    let older_node = RouterError::Relay(
+        "worker error: trusted-circle RPC layer offload did not attach every enrolled peer".into(),
+    );
+    assert!(public_dispatch_error(&older_node).contains("did not attach in time"));
+}
+
+#[test]
 fn model_api_keeps_peer_addresses_and_backend_paths_private() {
     let detail = "dial /ip4/203.0.113.17/tcp/4001/p2p/private-peer at /private/operator/model.gguf";
     let error = RouterError::Relay(detail.to_string());
