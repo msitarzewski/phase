@@ -776,8 +776,9 @@ const COORDINATOR_PULL_IDLE_ATTEMPTS: u32 = 3;
 /// slices came from the coordinator say the same, and can only download.
 pub(crate) const NO_SLICE_SOURCE: &str =
     "no trusted HTTPS source URL available for uncached slices";
-/// How long finished slices are kept for the coordinator that asked for them.
-/// It loads the model right after, and a slice missing then fails that load.
+/// How long finished slices are kept for the coordinator after it last asked
+/// about them. It asks right before it loads the model, and a slice missing
+/// then fails that load.
 const SLICE_HANDOFF: Duration = Duration::from_secs(5 * 60);
 
 /// Enrolled control message sent over `/phase/shard-hydrate/1.0.0`.
@@ -1003,11 +1004,18 @@ impl ShardHydrationEngine {
             ShardHydrateControlRequest::Poll { model_cid_hex } => {
                 let cid = model_cid_hex.to_ascii_lowercase();
                 let key = (caller, cid.clone());
-                let jobs = self
+                let mut jobs = self
                     .jobs
                     .lock()
                     .map_err(|_| anyhow!("hydration state lock poisoned"))?;
-                if let Some(job) = jobs.get(&key) {
+                if let Some(job) = jobs.get_mut(&key) {
+                    if job.settled_at.is_some() {
+                        // The coordinator still wants them: name only what is
+                        // on disk now, and keep that for it again.
+                        job.ready_sha256s
+                            .retain(|sha| self.slice_cache_dir.join(sha).is_file());
+                        job.settled_at = Some(std::time::Instant::now());
+                    }
                     Ok(job.to_response())
                 } else {
                     Ok(ShardHydrateControlResponse {
@@ -5712,16 +5720,16 @@ mod capacity_offer_tests {
         assert_eq!(slice_cache_budget(64 * GIB, 0, 0), 64 * GIB);
     }
 
-    #[test]
-    fn slices_another_coordinator_is_about_to_load_are_not_evicted() {
+    #[tokio::test]
+    async fn slices_another_coordinator_is_about_to_load_are_not_evicted() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = ShardHydrationEngine::new(
+        let engine = Arc::new(ShardHydrationEngine::new(
             PeerId::random(),
             dir.path().to_path_buf(),
             dir.path().join("rpc"),
             None,
             false,
-        );
+        ));
         let (first, second) = (PeerId::random(), PeerId::random());
         let slice = "a".repeat(64);
         let set_job = |settled_at| {
@@ -5757,6 +5765,21 @@ mod capacity_offer_tests {
         // Loaded long ago.
         set_job(std::time::Instant::now().checked_sub(SLICE_HANDOFF));
         assert!(evicted_for(&second));
+
+        // Long ago, but its coordinator still asks for it: kept again.
+        let poll = || {
+            let request = ShardHydrateControlRequest::Poll {
+                model_cid_hex: "model".into(),
+            };
+            engine.handle_request(first, request, 1 << 20)
+        };
+        set_job(std::time::Instant::now().checked_sub(SLICE_HANDOFF));
+        std::fs::write(dir.path().join(&slice), b"data").unwrap();
+        assert_eq!(poll().await.unwrap().ready_sha256s, [slice.clone()]);
+        assert!(!evicted_for(&second));
+        // What is gone from the disk is no longer promised.
+        std::fs::remove_file(dir.path().join(&slice)).unwrap();
+        assert!(poll().await.unwrap().ready_sha256s.is_empty());
     }
 
     #[tokio::test]

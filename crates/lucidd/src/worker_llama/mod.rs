@@ -2333,15 +2333,7 @@ async fn hydrate_plan_helpers(
             let Some(status) = status else {
                 return (peer, None);
             };
-            let mut digests = std::collections::HashSet::with_capacity(status.ready_sha256s.len());
-            for hex_str in &status.ready_sha256s {
-                if let Ok(bytes) = hex::decode(hex_str) {
-                    if let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()) {
-                        digests.insert(arr);
-                    }
-                }
-            }
-            (peer, Some(Arc::new(digests)))
+            (peer, Some(Arc::new(ready_digests(&status))))
         });
     }
 
@@ -2360,7 +2352,53 @@ async fn hydrate_plan_helpers(
         }
     }
 
-    Ok(hydrated_map)
+    // The last helper may have finished long after the first. Ask each once more
+    // what it still has: that also makes it keep the slices until its tunnel
+    // opens. Without an answer, the tunnel sends everything.
+    let still_ready = futures_util::future::join_all(hydrated_map.keys().map(|peer| async {
+        let status = poll_hydration(&discovery, *peer, model_cid_hex).await;
+        (*peer, status.map(|status| ready_digests(&status)))
+    }));
+    let still_ready = tokio::select! {
+        _ = cancel_rx.wait_for(|c| *c) => {
+            tracker.clear_all_hydration();
+            return Err(WorkerError::Other(MODEL_LOAD_CANCELLED_MSG.to_string()));
+        }
+        still_ready = still_ready => still_ready,
+    };
+    Ok(still_ready
+        .into_iter()
+        .filter_map(|(peer, digests)| {
+            let digests = digests.filter(|digests| !digests.is_empty())?;
+            Some((peer, Arc::new(digests)))
+        })
+        .collect())
+}
+
+/// The slices a helper says it can replay.
+fn ready_digests(
+    status: &crate::shard_worker::ShardHydrateControlResponse,
+) -> std::collections::HashSet<[u8; 32]> {
+    status
+        .ready_sha256s
+        .iter()
+        .filter_map(|digest| hex::decode(digest).ok()?.try_into().ok())
+        .collect()
+}
+
+async fn poll_hydration(
+    discovery: &phase_net::Discovery,
+    peer: phase_net::PeerId,
+    model_cid_hex: &str,
+) -> Option<crate::shard_worker::ShardHydrateControlResponse> {
+    let request = crate::shard_worker::ShardHydrateControlRequest::Poll {
+        model_cid_hex: model_cid_hex.to_ascii_lowercase(),
+    };
+    let request = serde_json::to_vec(&request).ok()?;
+    match discovery.request_shard_hydrate(peer, request).await {
+        Ok(phase_net::ShardHydrateReply::Ok(bytes)) => serde_json::from_slice(&bytes).ok(),
+        _ => None,
+    }
 }
 
 /// Ask one helper to prepare the slices in `manifest`, and wait until it is done
@@ -2448,37 +2486,22 @@ async fn hydrate_helper(
             tracker.set_hydration(peer, None);
             return None;
         }
-        let poll_req = crate::shard_worker::ShardHydrateControlRequest::Poll {
-            model_cid_hex: cid.clone(),
-        };
-        let Ok(poll_bytes) = serde_json::to_vec(&poll_req) else {
+        let Some(next) = poll_hydration(discovery, peer, &cid).await else {
             break;
         };
-        match discovery.request_shard_hydrate(peer, poll_bytes).await {
-            Ok(phase_net::ShardHydrateReply::Ok(bytes)) => {
-                if let Ok(next) = serde_json::from_slice::<
-                    crate::shard_worker::ShardHydrateControlResponse,
-                >(&bytes)
-                {
-                    status = next;
-                    tracker.set_hydration(
-                        peer,
-                        Some(rpc_peers::HelperHydrationSnapshot {
-                            state: status.state.clone(),
-                            ready_tensors: status.ready_tensors,
-                            total_tensors: status.total_tensors,
-                            ready_bytes: status.ready_bytes,
-                            total_bytes: status.total_bytes,
-                            bytes_per_sec: status.bytes_per_sec,
-                            error: status.error.clone(),
-                        }),
-                    );
-                } else {
-                    break;
-                }
-            }
-            _ => break,
-        }
+        status = next;
+        tracker.set_hydration(
+            peer,
+            Some(rpc_peers::HelperHydrationSnapshot {
+                state: status.state.clone(),
+                ready_tensors: status.ready_tensors,
+                total_tensors: status.total_tensors,
+                ready_bytes: status.ready_bytes,
+                total_bytes: status.total_bytes,
+                bytes_per_sec: status.bytes_per_sec,
+                error: status.error.clone(),
+            }),
+        );
     }
     tracing::info!(
         %peer,

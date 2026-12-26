@@ -300,10 +300,10 @@ impl RpcTrafficTracker {
 /// being loaded across helpers. The range length follows as a little-endian
 /// `u64`; content requests carry no metadata at all.
 const SLICE_REQUEST_TAG: &[u8] = b"lucid-slice/1\0";
-/// Tensors closer together than this travel in one range. The gap holds
-/// alignment padding and the small tensors the index leaves out; it is too
-/// short for any tensor the index lists, so none of another helper's fit.
-const SLICE_SPAN_MAX_GAP_BYTES: u64 = crate::shard_plan::SLICE_HYDRATION_MIN_TENSOR_BYTES - 1;
+/// Tensors closer together than this travel in one range. GGUF starts every
+/// tensor on a 32-byte boundary, so a shorter gap is padding: no other tensor,
+/// however small, fits in it.
+const SLICE_SPAN_MAX_GAP_BYTES: u64 = 31;
 /// How often a running transfer re-checks that its helper is still allowed.
 const SLICE_RECHECK_CHUNKS: u32 = 256;
 

@@ -3328,7 +3328,7 @@ impl SliceSharingPair {
         connect(&coordinator_net, &helper_net).await;
         let helper_peer = *helper_net.local_peer_id();
 
-        // Layer tensors of uneven size with a small unindexed gap after each.
+        // Layer tensors of uneven size with padding after each.
         let mut file = b"GGUF\x03\0\0\0".to_vec();
         let mut tensors = Vec::new();
         for layer in 0..SHARED_LAYERS {
@@ -3345,7 +3345,7 @@ impl SliceSharingPair {
                 fnv64_hex: None,
             });
             file.extend_from_slice(&bytes);
-            file.extend_from_slice(&[0_u8; 96]);
+            file.extend_from_slice(&[0_u8; 16]);
         }
         let model_cid = hex::encode(Sha256::digest(&file));
         let model_path = dir.path().join("model.gguf");
@@ -3568,50 +3568,59 @@ async fn helpers_on_this_network_get_their_slices_from_the_coordinator() {
 }
 
 /// A helper from before slices came from the coordinator can only download.
+/// This one also loses a slice before the load starts.
 #[tokio::test]
-async fn a_helper_that_cannot_fetch_from_here_is_given_the_download_address() {
+async fn an_older_helper_gets_the_download_address_and_a_lost_slice_is_not_counted() {
     use crate::shard_worker::{ShardHydrateControlRequest, ShardHydrateControlResponse};
 
     let pair = SliceSharingPair::start().await;
     let sources = pair.sources.clone();
+    let saved = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let on_disk = saved.clone();
+    let reply = |state: &str, ready: Vec<String>, error: Option<&str>| {
+        let reply = ShardHydrateControlResponse {
+            model_cid_hex: String::new(),
+            state: state.into(),
+            ready_tensors: ready.len() as u32,
+            total_tensors: 2,
+            ready_bytes: 0,
+            total_bytes: 0,
+            bytes_per_sec: 0,
+            ready_sha256s: ready,
+            error: error.map(str::to_string),
+            received_bytes: 0,
+        };
+        phase_net::ShardHydrateReply::Ok(serde_json::to_vec(&reply).unwrap())
+    };
     pair.helper_net
         .set_shard_hydrate_handler(Some(phase_net::ShardHydrateHandler::new(
             move |_, request| {
-                let sources = sources.clone();
-                async move {
-                    let Ok(ShardHydrateControlRequest::Start { signed_manifest }) =
-                        serde_json::from_slice(&request)
-                    else {
-                        return phase_net::ShardHydrateReply::Refused("unexpected".into());
-                    };
-                    let manifest = signed_manifest.manifest;
-                    let downloads = manifest.source_url.is_some();
-                    sources.lock().unwrap().push(manifest.source_url.clone());
-                    let ready: Vec<String> = manifest
-                        .tensors
-                        .iter()
-                        .filter(|_| downloads)
-                        .map(|tensor| tensor.sha256_hex.clone())
-                        .collect();
-                    let reply = ShardHydrateControlResponse {
-                        model_cid_hex: manifest.model_cid_hex,
-                        state: if downloads { "ready" } else { "partial" }.into(),
-                        ready_tensors: ready.len() as u32,
-                        total_tensors: manifest.tensors.len() as u32,
-                        ready_bytes: 0,
-                        total_bytes: 0,
-                        bytes_per_sec: 0,
-                        ready_sha256s: ready,
-                        error: (!downloads)
-                            .then(|| crate::shard_worker::NO_SLICE_SOURCE.to_string()),
-                        received_bytes: 0,
-                    };
-                    phase_net::ShardHydrateReply::Ok(serde_json::to_vec(&reply).unwrap())
-                }
+                let answer = match serde_json::from_slice(&request).unwrap() {
+                    ShardHydrateControlRequest::Start { signed_manifest } => {
+                        let manifest = signed_manifest.manifest;
+                        sources.lock().unwrap().push(manifest.source_url.clone());
+                        if manifest.source_url.is_some() {
+                            let ready: Vec<String> = manifest
+                                .tensors
+                                .into_iter()
+                                .map(|tensor| tensor.sha256_hex)
+                                .collect();
+                            *on_disk.lock().unwrap() = ready[1..].to_vec();
+                            reply("ready", ready, None)
+                        } else {
+                            let why = crate::shard_worker::NO_SLICE_SOURCE;
+                            reply("partial", Vec::new(), Some(why))
+                        }
+                    }
+                    _ => reply("ready", on_disk.lock().unwrap().clone(), None),
+                };
+                async move { answer }
             },
         )))
         .unwrap();
-    assert_eq!(pair.hydrate().await.len(), 2);
+    let ready = pair.hydrate().await;
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready, *saved.lock().unwrap());
     let sources = pair.sources.lock().unwrap().clone();
     assert_eq!(sources.len(), 2);
     assert_eq!(sources[0], None);
@@ -3770,28 +3779,27 @@ fn slice_spans_join_neighbours_and_respect_the_size_limit() {
             .map(|span| rpc_peers::span_range(span))
             .collect::<Vec<_>>()
     };
-    // Out of order, one small gap, one large gap.
+    // Out of order, one gap of padding, one large gap.
     let tensors = vec![
         tensor(20 * MIB, MIB),
         tensor(0, 2 * MIB),
-        tensor(2 * MIB + 64, 2 * MIB),
+        tensor(2 * MIB + 16, 2 * MIB),
     ];
     assert_eq!(
         ranges(tensors.clone(), u64::MAX),
-        vec![(0, 4 * MIB + 64), (20 * MIB, 21 * MIB)]
+        vec![(0, 4 * MIB + 16), (20 * MIB, 21 * MIB)]
     );
     assert_eq!(
         ranges(tensors, 3 * MIB),
         vec![
             (0, 2 * MIB),
-            (2 * MIB + 64, 4 * MIB + 64),
+            (2 * MIB + 16, 4 * MIB + 16),
             (20 * MIB, 21 * MIB)
         ]
     );
-    // The gap can hold padding and small tensors, never one the index lists.
-    let listed = crate::shard_plan::SLICE_HYDRATION_MIN_TENSOR_BYTES;
+    // Padding only: a tensor of another layer, however small, ends the range.
     let apart = |gap| ranges(vec![tensor(0, MIB), tensor(MIB + gap, MIB)], u64::MAX).len();
-    assert_eq!((apart(listed - 1), apart(listed)), (1, 2));
+    assert_eq!((apart(0), apart(31), apart(32)), (1, 1, 2));
     // A tensor over the limit still travels, alone.
     assert_eq!(
         ranges(vec![tensor(8, 9 * MIB)], MIB),
