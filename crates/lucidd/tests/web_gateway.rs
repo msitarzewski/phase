@@ -2891,18 +2891,21 @@ async fn web_gateway_new_questions_send_no_earlier_detail_to_the_search_provider
         .with_web_grounder(grounder.clone());
     let router = build_web_gateway_router(state);
     let mut client = 0;
-    let mut searched = async |earlier: [&str; 2], latest: &str, rewrite, search_query| {
+    let mut searched = async |earlier: &[&str], latest: &str, rewrite, search_query| {
         mock.replies.lock().unwrap().clear();
         mock.replies.lock().unwrap().extend(rewrite);
         grounder.seen_prompts.lock().unwrap().clear();
+        let mut messages: Vec<_> = ["user", "assistant"]
+            .into_iter()
+            .cycle()
+            .zip(earlier)
+            .map(|(role, content)| json!({"role": role, "content": content}))
+            .collect();
+        messages.push(json!({"role": "user", "content": latest}));
         let mut ask = json!({
             "model": "public-model",
             "web_search": true,
-            "messages": [
-                {"role": "user", "content": earlier[0]},
-                {"role": "assistant", "content": earlier[1]},
-                {"role": "user", "content": latest},
-            ],
+            "messages": messages,
         });
         if let Some(query) = search_query {
             ask["search_query"] = json!(query);
@@ -2925,15 +2928,15 @@ async fn web_gateway_new_questions_send_no_earlier_detail_to_the_search_provider
         "Project Orchid population",
         "Tokyo population Dana",
     ] {
-        assert_eq!(searched(orchid, tokyo, Some(rewrite), None).await, [tokyo]);
+        assert_eq!(searched(&orchid, tokyo, Some(rewrite), None).await, [tokyo]);
     }
     let code = Some("Tokyo population TOKYO713");
-    assert_eq!(searched(booking, tokyo, code, None).await, [tokyo]);
+    assert_eq!(searched(&booking, tokyo, code, None).await, [tokyo]);
     // An earlier message that shares a word is no retry, nor when the page wrote
     // the search.
-    assert_eq!(searched(booking, tokyo, None, None).await, [tokyo]);
+    assert_eq!(searched(&booking, tokyo, None, None).await, [tokyo]);
     assert_eq!(
-        searched(booking, tokyo, None, Some("Tokyo residents")).await,
+        searched(&booking, tokyo, None, Some("Tokyo residents")).await,
         ["Tokyo residents", tokyo]
     );
     // "Retry" or "verify" as a topic does not ask for the earlier question.
@@ -2947,24 +2950,41 @@ async fn web_gateway_new_questions_send_no_earlier_detail_to_the_search_provider
         "Verify that Peru has a king",
         "verify 東京の人口",
     ] {
-        assert_eq!(searched(booking, topic, None, None).await, [topic]);
+        assert_eq!(searched(&booking, topic, None, None).await, [topic]);
         assert_eq!(
-            searched(booking, topic, None, Some("backoff rules")).await[0],
+            searched(&booking, topic, None, Some("backoff rules")).await[0],
             "backoff rules",
             "{topic}"
         );
-        let asked = searched(booking, topic, None, Some("backoff rules")).await;
+        let asked = searched(&booking, topic, None, Some("backoff rules")).await;
         assert!(asked[1..].iter().all(|q| q == topic), "{asked:?}");
     }
 
+    // A check of something older is about that, not about what came in between.
+    let verify = "Can you verify the population of Peru?";
+    let peru = ["What is the population of Peru?", "About 34 million."];
+    let between = [peru, booking].concat();
+    assert_eq!(searched(&between, verify, None, None).await, [verify]);
+    assert_eq!(
+        searched(&between, verify, None, Some("Peru population")).await,
+        ["Peru population", verify]
+    );
+    assert_eq!(searched(&peru, verify, None, None).await[0], peru[0]);
+
     // A follow-up borrows its subject, but not everything around it.
     assert_eq!(
-        searched(orchid, "Who leads it?", Some("Project Orchid leader"), None).await,
+        searched(
+            &orchid,
+            "Who leads it?",
+            Some("Project Orchid leader"),
+            None
+        )
+        .await,
         ["Project Orchid leader"]
     );
     assert_eq!(
         searched(
-            orchid,
+            &orchid,
             "Who leads it?",
             Some("Dana Reyes leads Project Orchid Austin"),
             None
@@ -2982,7 +3002,7 @@ async fn web_gateway_new_questions_send_no_earlier_detail_to_the_search_provider
         "Are you sure about Lima?",
     ] {
         assert_eq!(
-            searched(peru, again, None, None).await[0],
+            searched(&peru, again, None, None).await[0],
             earlier,
             "{again}"
         );
