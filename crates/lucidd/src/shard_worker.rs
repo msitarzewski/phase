@@ -5964,7 +5964,7 @@ mod capacity_offer_tests {
         };
         set_job(std::time::Instant::now().checked_sub(SLICE_HANDOFF));
         std::fs::write(dir.path().join(&slice), b"data").unwrap();
-        assert_eq!(poll().await.unwrap().ready_sha256s, [slice.clone()]);
+        assert_eq!(poll().await.unwrap().ready_sha256s, vec![slice.clone()]);
         assert!(!evicted_for(&second));
         // What is gone from the disk is no longer promised.
         std::fs::remove_file(dir.path().join(&slice)).unwrap();

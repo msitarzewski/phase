@@ -3434,6 +3434,7 @@ impl SliceSharingPair {
             policy_enrolling(&[&coordinator]),
             cluster_config(true),
             engine,
+            crate::shard_worker::RpcWorkloadGate::default(),
         );
         let sources = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = sources.clone();
