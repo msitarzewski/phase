@@ -1292,6 +1292,23 @@ pub fn inspect_gguf_shard_metadata(path: &Path) -> Result<GgufShardMetadata> {
     Ok(read_gguf_shards(path)?.metadata)
 }
 
+/// A draft head carries its own late layers but not the model's first one.
+/// Reading the layers, not the name, also catches a renamed head and keeps
+/// full models that include theirs.
+fn is_draft_head(gguf: &InspectedGguf) -> bool {
+    let first = gguf.tensors.iter().filter_map(|t| t.layer).min();
+    first.is_some_and(|layer| layer > 0)
+}
+
+/// Whether a GGUF file holds only a draft head for another model. `name`, its
+/// file name without the extension, decides only when it cannot be read.
+pub fn is_draft_head_file(path: &Path, name: &str) -> bool {
+    read_gguf_shards(path).map_or_else(
+        |_| crate::runtime_manager::is_mtp_draft_filename(name),
+        |gguf| is_draft_head(&gguf),
+    )
+}
+
 /// Return a diagnostic reason when a GGUF header uses a metadata layout that
 /// `llama.cpp` cannot load (such as Ollama's native `qwen3vl` blobs missing
 /// `qwen3vl.rope.dimension_sections`), or when it holds only a draft head for
@@ -1300,17 +1317,11 @@ pub fn inspect_gguf_shard_metadata(path: &Path) -> Result<GgufShardMetadata> {
 /// fixtures.
 pub fn gguf_llama_cpp_incompatibility(path: &Path) -> Option<String> {
     match read_gguf_shards(path) {
-        Ok(inspected) => {
-            // A draft head carries its own late layers but not the model's
-            // first one. Reading the layers, not the name, also catches a
-            // renamed head and keeps full models that include theirs.
-            let first = inspected.tensors.iter().filter_map(|t| t.layer).min()?;
-            (first > 0).then(|| {
-                format!(
-                    "{LLAMA_CPP_INCOMPATIBLE_PREFIX} it holds only a draft head for another model, not a model that runs on its own"
-                )
-            })
-        }
+        Ok(inspected) => is_draft_head(&inspected).then(|| {
+            format!(
+                "{LLAMA_CPP_INCOMPATIBLE_PREFIX} it holds only a draft head for another model, not a model that runs on its own"
+            )
+        }),
         Err(error) => {
             let msg = error.to_string();
             msg.contains(LLAMA_CPP_INCOMPATIBLE_PREFIX).then_some(msg)

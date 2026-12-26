@@ -866,7 +866,7 @@ fn gguf_with_layers(layers: &[u32]) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn a_saved_draft_head_is_not_restored_as_a_model() {
+async fn a_draft_head_is_neither_installed_nor_restored_as_a_model() {
     let temp = tempfile::tempdir().unwrap();
     let store = Arc::new(ArtifactStore::new(temp.path().join("store")).unwrap());
     let verified_dir = temp.path().join("verified");
@@ -881,21 +881,35 @@ async fn a_saved_draft_head_is_not_restored_as_a_model() {
         )
         .unwrap()
     };
-    let before = plane(Arc::new(ModelRegistry::new(
-        NodeIdentity::generate(),
-        dht.clone(),
-    )));
-    // The layers decide, not the name: `chat-mtp` is a complete model that
-    // includes its own head, `renamed-head` is only a head.
-    for (alias, layers) in [("chat-mtp", vec![0, 1]), ("renamed-head", vec![1])] {
-        let bytes = gguf_with_layers(&layers);
+    let saved = Arc::new(ModelRegistry::new(NodeIdentity::generate(), dht.clone()));
+    let before = plane(saved.clone());
+    let add = |layers: &[u32]| {
+        let bytes = gguf_with_layers(layers);
         let blob = store.add_blob(&bytes).unwrap();
         let cid = ModelCid::from_hex(blob.as_str()).unwrap();
-        before
-            .register_installed(alias, cid, bytes.len() as u64, &None)
-            .await
-            .unwrap();
-    }
+        (cid, bytes)
+    };
+    // The layers decide, not the name: `chat-mtp` is a complete model that
+    // includes its own head, `renamed-head` is only a head.
+    let (model, bytes) = add(&[0, 1]);
+    before
+        .register_installed("chat-mtp", model, bytes.len() as u64, &None)
+        .await
+        .unwrap();
+    let (head, bytes) = add(&[1]);
+    let refused = before
+        .register_installed("renamed-head", head, bytes.len() as u64, &None)
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("draft head"), "{refused}");
+
+    // A catalog saved by a version that still accepted the head.
+    std::fs::write(verified_dir.join(format!("{}.gguf", head.to_hex())), &bytes).unwrap();
+    saved
+        .register_installed_content_for_tests("renamed-head", head, bytes.len() as u64)
+        .await
+        .unwrap();
+    before.persist_installed_catalog().await.unwrap();
 
     let registry = Arc::new(ModelRegistry::new(NodeIdentity::generate(), dht));
     let restored = plane(registry.clone())
@@ -905,6 +919,41 @@ async fn a_saved_draft_head_is_not_restored_as_a_model() {
     assert_eq!(restored.len(), 1);
     assert_eq!(restored[0].model_id, "chat-mtp");
     assert_eq!(registry.local_installed_async().await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_model_folder_offers_full_models_and_no_draft_heads() {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("models");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("chat-mtp.gguf"), gguf_with_layers(&[0, 1])).unwrap();
+    std::fs::write(folder.join("renamed-head.gguf"), gguf_with_layers(&[1])).unwrap();
+    // Unreadable, so only its name tells.
+    std::fs::write(folder.join("mtp-chat.gguf"), b"GGUF\x03\0\0\0draft").unwrap();
+    let is_head = |name: &str| {
+        crate::shard_plan::is_draft_head_file(&folder.join(format!("{name}.gguf")), name)
+    };
+    assert!(!is_head("chat-mtp"));
+    assert!(is_head("renamed-head"));
+    assert!(is_head("mtp-chat"));
+
+    let registry = ModelRegistry::new(NodeIdentity::generate(), Arc::new(TestDht::default()));
+    let store = Arc::new(ArtifactStore::new(temp.path().join("store")).unwrap());
+    for (name, usable) in [("chat-mtp", true), ("renamed-head", false)] {
+        let imported = registry
+            .import_verified_gguf(
+                store.clone(),
+                folder.clone(),
+                folder.join(format!("{name}.gguf")),
+                temp.path().join("verified"),
+                name,
+                4096,
+                1,
+                "llama.cpp",
+            )
+            .await;
+        assert_eq!(imported.is_ok(), usable, "{name}: {imported:?}");
+    }
 }
 
 #[tokio::test]

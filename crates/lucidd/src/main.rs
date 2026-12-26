@@ -3517,7 +3517,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             continue;
                         };
                         if lucidd::runtime_manager::is_mmproj_filename(&model_id)
-                            || lucidd::runtime_manager::is_mtp_draft_filename(&model_id)
+                            || lucidd::shard_plan::is_draft_head_file(&path, &model_id)
                         {
                             continue;
                         }
