@@ -2953,8 +2953,8 @@ fn has_explicit_search_cue(lower: &str) -> bool {
         })
 }
 
-/// "Search again", "no, try again. You missed one": a clause that says little
-/// more than that. "What is the AWS retry policy?" is a question of its own.
+/// "Search again", "no, try again. You missed one": a clause that says only
+/// that. "What is a retry policy?" is a question of its own.
 fn is_retry_search_followup(prompt: &str) -> bool {
     let lower = prompt.to_ascii_lowercase();
     const RETRY_PHRASES: &[&str] = &[
@@ -2966,15 +2966,44 @@ fn is_retry_search_followup(prompt: &str) -> bool {
         "search the internet again",
         "search the web again",
     ];
-    lower
-        .split(['.', ',', '!', '?', ';', ':', '\n'])
-        .any(|clause| {
-            RETRY_PHRASES.iter().any(|p| {
-                clause
-                    .split_once(p)
-                    .is_some_and(|(a, b)| non_meta_keywords(&format!("{a} {b}")).len() <= 1)
+    // Next to a question or a "retry: ...", the rest of the message counts too.
+    let asks_more = lower.contains(['?', ':']) && !topic_words(&lower).is_empty();
+    !asks_more
+        && lower
+            .split(['.', ',', '!', '?', ';', '\n'])
+            .filter(|clause| !opens_with_question_word(clause))
+            .any(|clause| {
+                RETRY_PHRASES.iter().any(|p| {
+                    clause
+                        .split_once(p)
+                        .is_some_and(|(a, b)| topic_words(&format!("{a} {b}")).is_empty())
+                })
             })
+}
+
+/// "How do I verify ...", "what is a retry ...": asks something, and is not a
+/// request to repeat or check what was said.
+fn opens_with_question_word(text: &str) -> bool {
+    text.split(|c: char| !c.is_alphanumeric())
+        .find(|word| !word.is_empty())
+        .is_some_and(|word| {
+            matches!(
+                word.to_lowercase().as_str(),
+                "what" | "whats" | "how" | "why" | "when" | "where" | "who" | "which"
+            )
         })
+}
+
+/// The words of `text` in any script that say what it is about, and not only
+/// that something is to be searched or checked.
+fn topic_words(text: &str) -> Vec<String> {
+    split_words(&text.to_lowercase())
+        .filter(|word| {
+            !is_meta_verification_word(word)
+                && !matches!(word.as_str(), "try" | "retry" | "look" | "no")
+                && !(word.is_ascii() && extract_search_keywords(word).is_empty())
+        })
+        .collect()
 }
 
 fn is_pure_transform_followup(prompt: &str) -> bool {
@@ -3154,11 +3183,14 @@ fn web_grounding_message_idx(messages: &[ChatMessage]) -> Option<usize> {
 }
 
 /// The user message this web turn is about, when earlier replies in the thread
-/// may hold its subject. `None` when the message stands alone or names URLs.
+/// may hold its subject. `None` when the message is complete on its own, so it is
+/// searched as typed and nothing said before it can get into the search, or when
+/// it names URLs.
 fn follow_up_question_idx(messages: &[ChatMessage], verify_claims: bool) -> Option<usize> {
     web_question_idx(messages, verify_claims).filter(|&idx| {
         messages[..idx].iter().any(|m| m.role == "assistant")
             && extract_explicit_https_urls(&messages[idx].content).is_empty()
+            && !OwnWords::of(&messages[idx].content).complete
     })
 }
 
@@ -3170,7 +3202,7 @@ fn web_question_idx(messages: &[ChatMessage], verify_claims: bool) -> Option<usi
             .iter()
             .rposition(|m| m.role == "assistant" && !m.content.trim().is_empty())?;
         prior_substantive_user_idx(messages, reply_idx)
-    } else if is_verification_followup(messages[last_idx].content.trim()) {
+    } else if is_verification_followup(&messages[..=last_idx]) {
         prior_substantive_user_idx(messages, last_idx)
     } else {
         web_grounding_message_idx(messages)
@@ -3310,37 +3342,28 @@ fn supported_search_query(answer: &str, conversation: &[ChatMessage]) -> Option<
     .then_some(query)
 }
 
-/// Whether `query` is a search for the last message in `thread`: an earlier
-/// subject or detail must not reach the search provider when the user has moved
-/// on. A message that is complete on its own lends the query no word from before
-/// it. One that leaves its subject to the chat may borrow a short one. The query
-/// also has to share a word with the message, if that has words to share.
+/// Whether `query` is a search for the last message in `thread`, which leaves its
+/// subject to the chat. It may borrow a short subject from before that message,
+/// not the details around it, and has to share a word with the message, if that
+/// has words to share.
 ///
-/// Other languages have no word list here, so there the limit on borrowed words
-/// has to do. Models often answer them in English, so a word that is new to the
-/// chat counts like a shared one.
+/// Other languages have no word list here. Models often answer them in English,
+/// so a word that is new to the chat counts like a shared one.
 fn asks_for_latest(query: &str, thread: &[ChatMessage]) -> bool {
     let Some((latest, earlier)) = thread.split_last() else {
         return false;
     };
     let own = OwnWords::of(&latest.content);
-    let said_before: HashSet<String> = earlier
-        .iter()
-        .flat_map(|m| search_terms(&m.content))
-        .collect();
-    let (borrowed, names) = borrowed_words(query, &search_terms(&latest.content), &said_before);
-    let limits = if own.complete {
-        (0, 0)
-    } else {
-        (MAX_BORROWED_WORDS, MAX_BORROWED_NAMES)
-    };
+    let earlier: Vec<&str> = earlier.iter().map(|m| m.content.as_str()).collect();
+    let earlier = earlier.join("\n");
+    let (borrowed, names) = borrowed_words(query, &latest.content, &earlier);
     let wanted = search_terms(query);
-    borrowed <= limits.0
-        && names <= limits.1
+    borrowed <= MAX_BORROWED_WORDS
+        && names <= MAX_BORROWED_NAMES
         && (!wanted.is_disjoint(&own.subject)
             || own.subject.is_empty()
             || (own.pronoun && own.subject.len() == 1)
-            || (!own.english && !wanted.is_subset(&said_before)))
+            || (!own.english && !wanted.is_subset(&search_terms(&earlier))))
 }
 
 /// What a message says without the chat around it.
@@ -3386,7 +3409,7 @@ impl OwnWords {
         let shouted = !message.chars().any(char::is_lowercase);
         let mut subject = HashSet::new();
         let (mut english, mut named) = (false, false);
-        let (mut pronoun, mut open) = (false, false);
+        let (mut pronoun, mut open, mut any) = (false, false, false);
         for sentence in message.split(['.', '?', '!', '\n']) {
             let words: Vec<(String, bool)> = split_words(sentence)
                 .map(|word| {
@@ -3421,6 +3444,8 @@ impl OwnWords {
                         open |= !is_name && !completed;
                     }
                     "and" if i == 0 => open = true,
+                    // "Any photos?", not "Any good pizza in Chicago?".
+                    "any" if i == 0 => any = true,
                     // "In Le Sserafim." answers or corrects, and asks nothing.
                     "in" | "by" | "from" | "for" | "at" | "on" | "of" | "with"
                         if i == 0 && !message.contains('?') =>
@@ -3438,7 +3463,7 @@ impl OwnWords {
         }
         let one_word = subject.len() <= 1 && !named;
         Self {
-            complete: english && !pronoun && !open && !one_word,
+            complete: english && !pronoun && !open && !one_word && (named || !any),
             subject,
             english,
             pronoun,
@@ -3470,27 +3495,32 @@ fn is_known_to_all(word: &str) -> bool {
     )
 }
 
-/// How many different words of `query` come from `said_before` and not from the
+/// How many different words of `query` come from `earlier` and not from the
 /// message itself (`own`), and how many of those are not plain lower-case words.
-/// Where words are not spaced, a copied stretch of up to nine letters is one.
-fn borrowed_words(
-    query: &str,
-    own: &HashSet<String>,
-    said_before: &HashSet<String>,
-) -> (usize, usize) {
-    let borrowed = |term: &String| said_before.contains(term) && !own.contains(term);
+/// Whole words count, so "TOKYO713" is not the "Tokyo" of the message. Where
+/// words are not spaced, a copied stretch of up to nine letters is one.
+fn borrowed_words(query: &str, own: &str, earlier: &str) -> (usize, usize) {
+    let words_of = |text: &str| split_words(&text.to_lowercase()).collect::<HashSet<_>>();
+    let (own_words, earlier_words) = (words_of(own), words_of(earlier));
+    let (own_terms, earlier_terms) = (search_terms(own), search_terms(earlier));
     let mut seen = HashSet::new();
     let (mut all, mut names) = (0, 0);
     for word in split_words(query).filter(|word| seen.insert(word.to_lowercase())) {
+        let lower = word.to_lowercase();
         let count = if word.starts_with(is_unspaced) {
-            let letters: Vec<char> = word.chars().collect();
+            let letters: Vec<char> = lower.chars().collect();
             let pairs: Vec<String> = letters.windows(2).map(|p| p.iter().collect()).collect();
             pairs
-                .split(|pair| !borrowed(pair))
+                .split(|pair| own_terms.contains(pair) || !earlier_terms.contains(pair))
                 .map(|copied| copied.len().div_ceil(8))
                 .sum()
         } else {
-            search_terms(&word).iter().filter(|t| borrowed(t)).count()
+            let within = |words: &HashSet<String>| words.iter().any(|w| w.contains(&lower));
+            let is_term = |terms: &HashSet<String>| !search_terms(&lower).is_disjoint(terms);
+            let said = within(&earlier_words) && !search_terms(&lower).is_empty();
+            let borrowed =
+                !within(&own_words) && (said || (is_term(&earlier_terms) && !is_term(&own_terms)));
+            usize::from(borrowed)
         };
         all += count;
         if !word.starts_with(char::is_lowercase) {
@@ -3717,41 +3747,29 @@ fn has_verification_cue(lower: &str) -> bool {
         .any(|tok| matches!(tok, "verify" | "factcheck" | "corroborate"))
 }
 
-fn is_verification_followup(prompt: &str) -> bool {
-    let trimmed = prompt.trim();
-    if trimmed.is_empty() || trimmed.len() > 240 {
+/// Whether the last message of `thread` only asks to check what was said:
+/// "verify these facts", "are you sure about Lima?". It says nothing that is new
+/// to the chat. "How do I verify that a PDF is signed?" is a question of its own.
+fn is_verification_followup(thread: &[ChatMessage]) -> bool {
+    let Some((last, earlier)) = thread.split_last() else {
+        return false;
+    };
+    let trimmed = last.content.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 240
+        || !extract_explicit_https_urls(trimmed).is_empty()
+        || !has_verification_cue(&trimmed.to_ascii_lowercase())
+        || opens_with_question_word(trimmed)
+    {
         return false;
     }
-    if !extract_explicit_https_urls(trimmed).is_empty() {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if !has_verification_cue(&lower) {
-        return false;
-    }
-    let topic_words = non_meta_keywords(trimmed);
-    let has_anaphora = lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|tok| {
-            matches!(
-                tok,
-                "these"
-                    | "those"
-                    | "that"
-                    | "this"
-                    | "it"
-                    | "them"
-                    | "above"
-                    | "earlier"
-                    | "previous"
-                    | "your"
-                    | "claims"
-                    | "facts"
-            )
-        });
-    // "How to verify email?" is a question of its own.
-    let refers_back = has_anaphora || lower.contains("are you sure");
-    topic_words.is_empty() || (refers_back && topic_words.len() <= 3)
+    let topic = topic_words(trimmed);
+    topic.len() <= 3
+        && topic.iter().all(|word| {
+            earlier
+                .iter()
+                .any(|m| split_words(&m.content.to_lowercase()).any(|said| said == *word))
+        })
 }
 
 /// Extracts a compact secondary search query targeting concrete named entities,
@@ -3946,11 +3964,12 @@ fn find_prior_substantive_user(messages: &[ChatMessage], before_idx: usize) -> O
 }
 
 fn prior_substantive_user_idx(messages: &[ChatMessage], before_idx: usize) -> Option<usize> {
-    messages[..before_idx].iter().rposition(|m| {
+    (0..before_idx).rev().find(|&idx| {
+        let m = &messages[idx];
         m.role == "user"
             && !m.content.trim().is_empty()
             && !is_retry_search_followup(&m.content)
-            && !is_verification_followup(&m.content)
+            && !is_verification_followup(&messages[..=idx])
             && !is_pure_transform_followup(&m.content)
     })
 }
@@ -4010,7 +4029,8 @@ fn resolve_web_grounding_plan(
     }
     let last_names_urls = !extract_explicit_https_urls(last).is_empty();
     let has_prior_context = messages[..last_idx].iter().any(|m| m.role == "assistant");
-    let verification_followup = has_prior_context && is_verification_followup(last);
+    let verification_followup =
+        has_prior_context && is_verification_followup(&messages[..=last_idx]);
 
     if verification_followup {
         let prior_user = find_prior_substantive_user(messages, last_idx);
@@ -4061,7 +4081,8 @@ fn resolve_web_grounding_plan(
     // an earlier message they did not ask about.
     let fallback_query = valid_client
         .and(server_resolved)
-        .filter(|s| !s.eq_ignore_ascii_case(&primary) && non_meta_keywords(s).len() >= 2);
+        .filter(|s| s == last && !s.eq_ignore_ascii_case(&primary))
+        .filter(|s| non_meta_keywords(s).len() >= 2);
     let subject_keywords = non_meta_keywords(&primary);
     let is_verification = has_verification_cue(&last.to_ascii_lowercase());
     Some(WebGroundingPlan {
@@ -6407,9 +6428,7 @@ mod tests {
             ),
             msg("user", "Now verify these facts using the web."),
         ];
-        assert!(is_verification_followup(
-            "Now verify these facts using the web."
-        ));
+        assert!(is_verification_followup(&thread));
         assert!(is_meta_only_query("verify these facts"));
         assert!(!is_meta_only_query("UPS brown truck color origin"));
 
@@ -6560,24 +6579,25 @@ mod tests {
             assert_eq!(plan.fallback_query, None, "{latest:?}");
         }
 
-        // A message that is complete on its own borrows nothing at all.
+        // A message that is complete on its own is searched as typed: no model is
+        // asked to rewrite it, so nothing said before it can get in.
         for latest in [
             "What is the population of Tokyo?",
             "What is the weather in Tokyo this week?",
             "Where is Tokyo?",
             "Best pizza in Chicago?",
+            "Any good pizza in Chicago?",
             "When did Apple release its first phone?",
             "Did the Beatles ever play in Paris?",
             "Who is the richest person in the world?",
             "What is the name of the company that makes the iPhone?",
             "I love Blackpink. Who are they?",
         ] {
-            let typed = without_search_operators(&latest.replace(['?', '.'], ""));
-            assert!(accepted(&typed, latest), "{latest:?}");
-            for borrowed in ["Dana", "office", "Project Orchid Dana Reyes"] {
-                let query = format!("{typed} {borrowed}");
-                assert!(!accepted(&query, latest), "{query:?}");
-            }
+            assert_eq!(
+                follow_up_question_idx(&thread(latest), false),
+                None,
+                "{latest:?}"
+            );
         }
 
         // One that leaves its subject to the chat borrows that, and no more.
@@ -6589,11 +6609,17 @@ mod tests {
             "what about Tokyo?",
             "And Tokyo?",
             "lol. In Tokyo.",
+            "Any photos to embed?",
             "WHO ARE THE MEMBERS?",
             "¿Quiénes son los miembros?",
             "Was kostet es?",
             "멤버는 누구야?",
         ] {
+            assert_eq!(
+                follow_up_question_idx(&thread(latest), false),
+                Some(2),
+                "{latest:?}"
+            );
             let typed = latest.replace(['?', '¿', '.'], "");
             let query = format!("{typed} Project Orchid Austin");
             assert!(accepted(&query, latest), "{query:?}");
@@ -6622,9 +6648,16 @@ mod tests {
 
     #[test]
     fn web_gateway_counts_borrowed_words_in_every_script() {
-        let count = |query: &str, own: &str, before: &str| {
-            borrowed_words(query, &search_terms(own), &search_terms(before))
-        };
+        let count = |query: &str, own: &str, before: &str| borrowed_words(query, own, before);
+        // A code that starts like a word of the message is not that word.
+        assert_eq!(
+            count(
+                "Tokyo TOKYO713 population",
+                "what about Tokyo",
+                "My booking code is TOKYO713"
+            ),
+            (1, 1)
+        );
         let before = "Boompala is a song by the K-pop group Le Sserafim";
         assert_eq!(
             count("Boompala song by Le Sserafim", "who wrote it", before),
