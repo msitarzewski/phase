@@ -2343,6 +2343,53 @@ mod tests {
         assert!(!wire.contains("secret.txt"));
     }
 
+    /// The last gate: whatever the model list says by now, lucidd must never
+    /// serve a turn the panel built as private from the Public Pool.
+    #[tokio::test]
+    async fn only_public_turns_may_reach_the_public_pool() {
+        for (local_only, public_request, expected) in [
+            (false, false, "x-lucid-no-public-fallback"),
+            (true, false, "x-lucid-local-only"),
+            (false, true, "x-lucid-public-only"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                    assert_ne!(socket.read_buf(&mut request).await.unwrap(), 0);
+                }
+                String::from_utf8_lossy(&request).to_ascii_lowercase()
+            });
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let sent = stream_chat_with_tools(
+                &client,
+                port,
+                "model".into(),
+                history_with_tools(),
+                local_only,
+                None,
+                public_request,
+                DEFAULT_CHAT_OUTPUT_TOKENS,
+                |_, _, _| Ok(()),
+            );
+            let (_, request) =
+                tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(sent, server) })
+                    .await
+                    .expect("header test timed out");
+            let request = request.unwrap();
+            let scopes: Vec<_> = request
+                .lines()
+                .filter_map(|line| line.strip_suffix(": true"))
+                .filter(|name| name.starts_with("x-lucid-"))
+                .collect();
+            assert_eq!(scopes, [expected]);
+        }
+    }
+
     #[tokio::test]
     async fn public_pool_stream_sends_no_tools_and_reports_route_and_verification() {
         use tokio::io::AsyncWriteExt;

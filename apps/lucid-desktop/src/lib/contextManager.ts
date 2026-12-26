@@ -10,7 +10,7 @@
  * The module is pure (no Svelte, no Tauri, type-only imports) so every rule
  * is unit-tested in isolation; `ChatPanel.svelte` only calls into it.
  */
-import type { ChatFileAttachment, ChatRequestMessage, ChatRole } from "./chatClient";
+import type { ChatFileAttachment, ChatRequestMessage, ChatRole, ToolsFit } from "./chatClient";
 import { mcpContextSummaryNote, withMcpContext, type McpContextAttachment } from "./mcpContext.ts";
 
 /** Gauge turns amber at this share of the context window. */
@@ -449,6 +449,16 @@ export function withAttachmentManifest(
 }
 
 /**
+ * `content` followed by the local clock time. The time changes every minute,
+ * so it goes after everything that stays the same between requests.
+ */
+export function withLocalTime(content: string, now: Date, timeZone?: string): string {
+  const time = new Intl.DateTimeFormat("en-US", { hour: "numeric", minute: "2-digit", timeZone }).format(now);
+  // Newer runtimes put a narrow no-break space before AM/PM.
+  return `${content}\n\n[Local time: ${time.replace(/\s/g, " ")}]`;
+}
+
+/**
  * Builds the request messages for a turn: the system prompt alone in the
  * system message, the latest compaction summary as a history turn pair, the
  * in-history turns after that summary, and the new user turn, with older
@@ -649,6 +659,13 @@ function withToolNote(text: string, maxChars: number): string {
   return clipMiddle(text, maxChars, "characters of tool output trimmed to fit the context window");
 }
 
+export interface FitOptions {
+  budgetTokens: number;
+  factor?: number | null;
+  /** Continue keeps 2, so the reply being continued and its question stay. */
+  keepTurns?: number;
+}
+
 /**
  * Tool-loop and pre-flight guard. Shrinks a request until its calibrated
  * estimate fits `budgetTokens`, least valuable content first:
@@ -664,13 +681,7 @@ function withToolNote(text: string, maxChars: number): string {
  */
 export function fitWireToBudget(
   input: readonly ChatRequestMessage[],
-  options: {
-    budgetTokens: number;
-    tools?: readonly unknown[] | null;
-    factor?: number | null;
-    /** Continue keeps 2, so the reply being continued and its question stay. */
-    keepTurns?: number;
-  },
+  options: FitOptions & { tools?: readonly unknown[] | null },
 ): FitResult {
   const wire = input.map((message) => ({ ...message }));
   // Tool definitions do not change while fitting: count them once.
@@ -770,4 +781,20 @@ export function fitWireToBudget(
     shrinkTool(largest, target);
   }
   return result();
+}
+
+/**
+ * How much of the context window tool definitions may take. A tool the model
+ * asked for may push out earlier turns (`fits`). Everything else gets at most
+ * half of what `wire` leaves free (`spare`), as tool results need room too.
+ */
+export function toolRoom(
+  wire: readonly ChatRequestMessage[],
+  options: FitOptions,
+): { fits: ToolsFit; spare: ToolsFit } {
+  const free = options.budgetTokens - applyCalibration(estimateRequestTokens(wire), options.factor);
+  return {
+    fits: (tools) => fitWireToBudget(wire, { ...options, tools }).fits,
+    spare: (tools) => applyCalibration(estimateRequestTokens([], tools), options.factor) <= free / 2,
+  };
 }

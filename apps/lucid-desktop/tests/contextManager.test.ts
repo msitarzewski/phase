@@ -37,6 +37,7 @@ import {
   replyReserve,
   replyTokensForRequest,
   withAttachmentManifest,
+  withLocalTime,
   type TranscriptMessage,
 } from "../src/lib/contextManager.ts";
 import type { ChatFileAttachment, ChatRequestMessage } from "../src/lib/chatClient.ts";
@@ -338,6 +339,14 @@ describe("wire construction", () => {
     // With no system prompt there is no system message at all.
     const bare = buildWireMessages({ systemPrompt: null, transcript });
     assert.deepEqual(bare.messages.map((m) => m.role), ["user", "assistant", "user", "assistant"]);
+  });
+});
+
+describe("local time", () => {
+  test("follows the message and leaves its start unchanged", () => {
+    const at = (iso: string) => withLocalTime("What's next?", new Date(iso), "America/Chicago");
+    assert.equal(at("2026-12-25T05:07:00Z"), "What's next?\n\n[Local time: 11:07 PM]");
+    assert.equal(at("2026-12-25T05:08:00Z"), "What's next?\n\n[Local time: 11:08 PM]");
   });
 });
 

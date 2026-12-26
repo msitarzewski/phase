@@ -36,11 +36,13 @@
     chatFileRefProblem,
     chatHasFileAttachments,
     chatHistoryApi,
+    answerToolSearch,
     chooseImageBackend,
     collectCapabilityInputs,
     displayProviderName,
     evidenceVerificationLabel,
     extractLeakedReActToolCall,
+    fitRequest,
     finishMcpToolCall,
     formatProvenanceToolsBadge,
     formatToolArguments,
@@ -52,6 +54,7 @@
     meshToolDefinitions,
     parseImageToolArgs,
     parseMeshToolCall,
+    planToolSearch,
     publicPoolChatBlocked,
     publicSpilloverPrompt,
     regenerateAttachmentProblem,
@@ -63,6 +66,10 @@
     newUuid,
     PUBLIC_POOL_DISCLOSURE,
     PUBLIC_TOOL_REFUSAL,
+    TOOL_SEARCH_NAME,
+    toolDefinitionName,
+    turnScopeProblem,
+    withLoadedTools,
     restoreChatFiles,
     restoreStoredEvidence,
     routeLabel,
@@ -92,6 +99,8 @@
     type StoredChatThread,
     type ToolApprovalGrant,
     type ToolArgsPreview,
+    type ToolSearchPlan,
+    type TurnScope,
     type ToolsHubSnapshot,
   } from "./chatClient";
   import {
@@ -151,7 +160,6 @@
     estimateMessageTokens,
     estimateRequestTokens,
     estimateTokensFromChars,
-    fitWireToBudget,
     formatTokenCount,
     measureContextUsage,
     normalizeContextSize,
@@ -159,7 +167,9 @@
     releaseCompactedFiles,
     replyReserve,
     replyTokensForRequest,
+    toolRoom,
     withAttachmentManifest,
+    withLocalTime,
     type ContextUsage,
     type TranscriptMessageKind,
   } from "./contextManager";
@@ -168,6 +178,8 @@
   import ToolsHubModal from "./ToolsHubModal.svelte";
 
   const MAX_TOOL_ROUNDS = 6;
+  /** Extra rounds a turn may spend on only loading tools. */
+  const MAX_SEARCH_ROUNDS = 4;
   const MAX_PENDING_IMAGES = 4;
   const ALLOWED_IMAGE_MIMES = new Set([
     "image/png",
@@ -737,6 +749,8 @@
   let afterMcpStop: (() => void) | undefined;
   let confirmingAlways = $state(false);
   let sessionApprovedTools = $state<Set<string>>(new Set());
+  /** Tools the model loaded with `tool_search`; they stay offered in that chat. */
+  let searchedTools = $state<{ threadId: string; names: ReadonlySet<string> } | null>(null);
 
   const hasCustomSystemPrompt = $derived(
     Boolean((toolsHub?.state.system_prompt ?? "").trim()),
@@ -2425,7 +2439,8 @@
       lastAppliedInitialModel = initialModel;
       scheduleModelActivation(initialModel, true);
     } else if (selectedModel && !models.includes(selectedModel)) {
-      selectedModel = models[0] ?? "";
+      // Never under a running turn: what it sends was built for its own model.
+      if (!busy) selectedModel = models[0] ?? "";
     } else if (!selectedModel && models.length > 0) {
       selectedModel = models[0];
     }
@@ -2723,6 +2738,7 @@
     preview: ToolArgsPreview,
     displayName: string,
     source: string,
+    neverAlways: boolean,
     isRemote = false,
   ): Promise<ToolApprovalDecision> {
     confirmingAlways = false;
@@ -2733,7 +2749,7 @@
         source,
         isRemote,
         preview,
-        neverAlways: isNeverAlwaysAllowTool(call.function.name),
+        neverAlways,
         resolve: (decision) => {
           confirmingAlways = false;
           pendingApproval = null;
@@ -2747,15 +2763,30 @@
     definitions: unknown[];
     /** Mesh tools among `definitions`; a turn runs only the ones it offered. */
     meshTools: MeshToolSpec[];
+    /** Tools the model can load with `tool_search`. */
+    deferredTools: ToolSearchPlan["deferred"];
+  }
+
+  function turnScope(): TurnScope {
+    return { model: selectedModel, publicPool: publicPoolChat };
+  }
+
+  /** Throws unless the chat is still what the turn was built for; call before each send. */
+  function requireTurnScope(scope: TurnScope) {
+    const problem = turnScopeProblem(scope, turnScope());
+    if (problem) throw new Error(problem);
   }
 
   /** Tool definitions offered to the model on the next request (no side effects). */
   function activeToolDefinitions(pending: PendingInputs = {}): OfferedTools {
     // Public Pool chats never offer local tools, the image and mesh tools included.
-    if (publicPoolChat) return { definitions: [], meshTools: [] };
-    const definitions: unknown[] = (toolsHub?.active_tool_definitions ?? [])
-      .filter((t) => !effectiveTorLocked || !t.name.startsWith("mcp__"))
-      .map((t) => t.definition);
+    if (publicPoolChat) return { definitions: [], meshTools: [], deferredTools: new Map() };
+    const plan = planToolSearch(
+      (toolsHub?.active_tool_definitions ?? []).filter(
+        (t) => !effectiveTorLocked || !t.name.startsWith("mcp__"),
+      ),
+    );
+    const definitions = [...plan.direct];
     if (imageToolAvailable()) definitions.push(imageToolDefinition().definition);
     let meshTools: MeshToolSpec[] = [];
     if (!effectiveTorLocked) {
@@ -2766,7 +2797,16 @@
       }).filter((tool) => !taken.has(tool.name));
       definitions.push(...meshTools.map((tool) => tool.definition));
     }
-    return { definitions, meshTools };
+    definitions.push(...plan.search);
+    const loaded = searchedTools?.threadId === currentThreadId ? searchedTools.names : [];
+    return {
+      definitions: withLoadedTools(definitions, loaded, plan.deferred, toolRoom(contextHistory.messages, {
+        budgetTokens: contextBudget(contextSize, outputTokenLimit),
+        factor: contextFactor,
+      }).spare),
+      meshTools,
+      deferredTools: plan.deferred,
+    };
   }
 
   function resolvePromptAndSkills(rawInput: string, pending: PendingInputs = {}): {
@@ -2774,6 +2814,7 @@
     systemPrompt: string | null;
     activeTools: unknown[];
     meshTools: MeshToolSpec[];
+    deferredTools: ToolSearchPlan["deferred"];
   } {
     const about = aboutLucid({
       model: selectedModel,
@@ -2794,6 +2835,7 @@
           : basePublic,
         activeTools: [],
         meshTools: [],
+        deferredTools: new Map(),
       };
     }
     const hub = toolsHub;
@@ -2821,12 +2863,10 @@
       year: "numeric",
       month: "long",
       day: "numeric",
-      hour: "numeric",
-      minute: "2-digit",
     }).format(now);
     const currentYear = now.getFullYear();
 
-    const { definitions: activeTools, meshTools } = activeToolDefinitions(pending);
+    const { definitions: activeTools, meshTools, deferredTools } = activeToolDefinitions(pending);
     const hasWebSearch = (hub?.active_tool_definitions ?? []).some(
       (t) => t.name === "web_search" || t.name === "web_fetch",
     );
@@ -2840,7 +2880,8 @@
     );
 
     const temporalGrounding = [
-      `Current local date and time: ${formattedDate} (${tz}).`,
+      // The clock time goes with the latest message (`withLocalTime`), not here.
+      `Today's local date: ${formattedDate} (${tz}).`,
       `Treat ${currentYear} and today's date above as the present—never assume your training cutoff is today.`,
       hasWebSearch
         ? `When asked about current events, news, market prices, recent releases, or anything time-sensitive, use your web search tools anchored to ${currentYear} / today's date rather than guessing from older training data.`
@@ -2871,7 +2912,7 @@
       .filter(Boolean)
       .join("\n\n");
 
-    return { userContent, systemPrompt, activeTools, meshTools };
+    return { userContent, systemPrompt, activeTools, meshTools, deferredTools };
   }
 
   /**
@@ -2929,11 +2970,12 @@
    * inserts the summary before the turns kept verbatim. Every message stays in
    * the scrollback; only the request changes. Returns false if cancelled.
    */
-  async function summarizeEarlierTurns(signal: AbortSignal): Promise<boolean> {
+  async function summarizeEarlierTurns(signal: AbortSignal, scope: TurnScope): Promise<boolean> {
+    requireTurnScope(scope);
     const plan = planCompaction(messages);
     if (!plan) return false;
     const firstKept = messages[plan.insertAt]!;
-    const summaryRequest = buildCompactionRequest(plan, { contextSize, factor: contextFactor, publicPool: publicPoolChat });
+    const summaryRequest = buildCompactionRequest(plan, { contextSize, factor: contextFactor, publicPool: scope.publicPool });
     const summaryOutputTokens = replyTokensForRequest({
       contextSize,
       outputTokens: SUMMARY_MAX_OUTPUT_TOKENS,
@@ -2941,7 +2983,7 @@
     });
     let text = "";
     const reply = await streamChatMessage(
-      selectedModel,
+      scope.model,
       summaryRequest,
       consumerMode ? false : localOnly,
       signal,
@@ -2951,7 +2993,7 @@
       undefined,
       {
         maxOutputTokens: summaryOutputTokens,
-        publicPool: publicPoolChat,
+        publicPool: scope.publicPool,
         hasAttachments: chatHasFileAttachments(messages) || mcpPrivate,
       },
     );
@@ -2994,7 +3036,7 @@
     error = null;
     contextNotice = null;
     try {
-      const compacted = await summarizeEarlierTurns(request.signal);
+      const compacted = await summarizeEarlierTurns(request.signal, turnScope());
       if (destroyed) return false;
       if (compacted) {
         await persistCurrentThread();
@@ -3088,10 +3130,11 @@
       return;
     }
 
+    const scope = turnScope();
     const pendingInputs: PendingInputs = { images: attached, files };
     const resolved = resolvePromptAndSkills(rawContent, pendingInputs);
-    const { userContent, systemPrompt } = resolved;
-    let { activeTools, meshTools } = resolved;
+    const { userContent } = resolved;
+    let { systemPrompt, activeTools, meshTools, deferredTools } = resolved;
     const request = beginTurn();
     error = null;
     contextNotice = null;
@@ -3139,22 +3182,26 @@
       stopping = false;
     };
 
-    const userTurn: ChatRequestMessage = {
+    // Built again after compaction, once the earlier turns are summarized.
+    const buildUserTurn = (): ChatRequestMessage => ({
       role: "user",
       // The model learns each file's ref, name, type and size, never its bytes,
       // and reads attached MCP context in full.
-      content: withMcpContext(withAttachmentManifest(userContent, files), mcpItems),
+      content: publicPoolChat
+        ? withMcpContext(withAttachmentManifest(userContent, files), mcpItems)
+        : withLocalTime(withMcpContext(withAttachmentManifest(userContent, files), mcpItems), new Date()),
       images: attached.length > 0 ? attached : undefined,
-    };
+    });
     let wireMessages: ChatRequestMessage[];
     let note: string | null = null;
     let overflow: string | null = null;
     try {
-      wireMessages = await buildTurnWire(systemPrompt, userTurn);
+      wireMessages = await buildTurnWire(systemPrompt, buildUserTurn());
       const budgetTokens = contextBudget(contextSize, outputTokenLimit);
       // Nothing is sent that cannot fit even with every earlier turn left out;
       // compacting earlier turns could not make room for it either.
-      const fit = fitWireToBudget(wireMessages, { budgetTokens, tools: activeTools, factor: contextFactor });
+      const { fit, tools } = fitRequest(wireMessages, activeTools, deferredTools, { budgetTokens, factor: contextFactor });
+      activeTools = tools;
       if (!fit.fits) {
         overflow = contextOverflowMessage({
           estimatedTokens: fit.estimatedTokens,
@@ -3168,10 +3215,10 @@
       if (!overflow && autoCompact && projected > budgetTokens && planCompaction(messages)) {
         assistant.statusMessage = "Compacting earlier turns to fit the context window…";
         try {
-          if (await summarizeEarlierTurns(request.signal)) {
-            wireMessages = await buildTurnWire(systemPrompt, userTurn);
+          if (await summarizeEarlierTurns(request.signal, scope)) {
             // Compaction released the compacted-out files: offer tools only what is left.
-            ({ activeTools, meshTools } = resolvePromptAndSkills(rawContent, pendingInputs));
+            ({ systemPrompt, activeTools, meshTools, deferredTools } = resolvePromptAndSkills(rawContent, pendingInputs));
+            wireMessages = await buildTurnWire(systemPrompt, buildUserTurn());
             note = "Earlier turns were compacted automatically.";
           }
         } catch (compactErr) {
@@ -3181,6 +3228,7 @@
         if (request.signal.aborted) throw new Error("Cancelled.");
         assistant.statusMessage = null;
       }
+      requireTurnScope(scope);
     } catch (prepErr) {
       if (destroyed) return;
       // Stopped or failed before the message was sent (e.g. during auto-compact).
@@ -3199,6 +3247,8 @@
       wireMessages,
       activeTools,
       meshTools,
+      deferredTools,
+      scope,
       request,
       continuation: false,
       note,
@@ -3214,7 +3264,8 @@
       error = publicPoolLock;
       return;
     }
-    const { systemPrompt, activeTools, meshTools } = resolvePromptAndSkills("");
+    const scope = turnScope();
+    const { systemPrompt, activeTools, meshTools, deferredTools } = resolvePromptAndSkills("");
     const request = beginTurn();
     error = null;
     contextNotice = null;
@@ -3237,6 +3288,8 @@
       wireMessages,
       activeTools,
       meshTools,
+      deferredTools,
+      scope,
       request,
       continuation: true,
       note: null,
@@ -3252,6 +3305,10 @@
     activeTools: unknown[];
     /** Mesh tools offered in `activeTools`. */
     meshTools: MeshToolSpec[];
+    /** Tools the model can still load into `activeTools`. */
+    deferredTools: ToolSearchPlan["deferred"];
+    /** The model and privacy everything above was built for. */
+    scope: TurnScope;
     request: AbortController;
     /** Appending to a reply that stopped at the length limit. */
     continuation: boolean;
@@ -3260,7 +3317,8 @@
   }
 
   async function runAssistantTurn(turn: AssistantTurn) {
-    const { assistant, wireMessages, activeTools, meshTools, request } = turn;
+    const { assistant, wireMessages, meshTools, deferredTools, scope, request } = turn;
+    let { activeTools } = turn;
     // Keep the lock even if Stop prevents committing this user message.
     const newlyPrivate = !currentThreadMcpPrivate && chatHasMcpContext(turn.commit);
     if (newlyPrivate) currentThreadMcpPrivate = true;
@@ -3274,19 +3332,25 @@
       let doneReason: string | null = null;
       const executedToolNames = new Set<string>();
 
-      for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
-        // Checked every round: a first reply from the pool makes the chat public.
-        const publicRequest = publicPoolChat;
-        const roundTools = publicRequest ? [] : activeTools;
+      /** Rounds that only loaded tools, which leave the limit for running them. */
+      let searchRounds = 0;
+
+      for (let round = 0; round < MAX_TOOL_ROUNDS + searchRounds; round++) {
+        // Checked every round: the models can change while an approval waits, and
+        // a reply from the pool makes the chat public.
+        requireTurnScope(scope);
+        const publicRequest = scope.publicPool;
         // Pre-flight and tool-loop guard: every round's request must fit the
         // window, so long Web Browser and MCP sessions shrink old tool output
         // (then the oldest turns) instead of failing.
-        const fit = fitWireToBudget(wireMessages, {
-          budgetTokens,
-          tools: roundTools,
-          factor: contextFactor,
-          keepTurns: turn.continuation ? 2 : 1,
-        });
+        const fitOptions = { budgetTokens, factor: contextFactor, keepTurns: turn.continuation ? 2 : 1 };
+        const { fit, tools: roundTools } = fitRequest(
+          wireMessages,
+          publicRequest ? [] : activeTools,
+          deferredTools,
+          fitOptions,
+        );
+        activeTools = roundTools;
         if (!fit.fits) {
           throw new Error(
             contextOverflowMessage({
@@ -3307,16 +3371,18 @@
         const contentBeforeRound = assistant.content;
         const offeredToolNames = new Set<string>();
         for (const entry of roundTools) {
-          const fnName = (entry as { function?: { name?: unknown } })?.function?.name;
-          if (typeof fnName === "string" && fnName) offeredToolNames.add(fnName);
+          const fnName = toolDefinitionName(entry);
+          if (fnName) offeredToolNames.add(fnName);
         }
-        assistant.toolsOffered = Math.max(assistant.toolsOffered ?? 0, offeredToolNames.size);
+        const availableTools = new Set(publicRequest ? [] : [...offeredToolNames, ...deferredTools.keys()]);
+        availableTools.delete(TOOL_SEARCH_NAME);
+        assistant.toolsOffered = Math.max(assistant.toolsOffered ?? 0, availableTools.size);
         // Earlier rounds and the reply being continued; this round's chunks
         // are replaced by its terminal evidence.
         const priorEvidence = assistant.evidence ?? null;
         let roundEvidence: ChatEvidence | null = null;
         const reply = await streamChatMessage(
-          selectedModel,
+          scope.model,
           fit.messages,
           effectiveLocalOnly,
           request.signal,
@@ -3354,7 +3420,7 @@
 
         roundEvidence = reply.evidence ?? roundEvidence;
         assistant.evidence = mergeTurnEvidence(priorEvidence, roundEvidence);
-        assistant.model = selectedModel || assistant.model || null;
+        assistant.model = scope.model || assistant.model || null;
         if (reply.usage) {
           const prev = assistant.usage;
           assistant.usage = {
@@ -3381,7 +3447,7 @@
         const replyRoute = reply.evidence?.route ?? "unknown";
         const leakedCall =
           offeredToolNames.size > 0
-            ? extractLeakedReActToolCall(roundText, offeredToolNames)
+            ? extractLeakedReActToolCall(roundText, new Set([...offeredToolNames, ...deferredTools.keys()]))
             : null;
         let effectiveToolCalls = reply.tool_calls ?? [];
 
@@ -3435,11 +3501,37 @@
           tool_calls: effectiveToolCalls,
         });
 
+        let loadedNow = false;
+        let ranTool = false;
         for (const call of effectiveToolCalls) {
           if (destroyed || request.signal.aborted) {
             cancelled = true;
             break;
           }
+          const search = answerToolSearch(
+            call,
+            deferredTools,
+            offeredToolNames,
+            activeTools,
+            toolRoom(wireMessages, fitOptions),
+          );
+          if (search) {
+            loadedNow ||= search.load.some((name) => !offeredToolNames.has(name));
+            activeTools = search.definitions;
+            const sent = activeTools.map((entry) => toolDefinitionName(entry) ?? "");
+            searchedTools = {
+              threadId: currentThreadId,
+              names: new Set(sent.filter((name) => deferredTools.has(name))),
+            };
+            wireMessages.push({
+              role: "tool",
+              tool_call_id: call.id,
+              name: call.function.name,
+              content: search.answer,
+            });
+            continue;
+          }
+          ranTool = true;
           const isImageTool = call.function.name === IMAGE_TOOL_NAME;
           // Only mesh tools this turn offered: a Tools Hub tool may share a name.
           const isMeshTool = meshTools.some((t) => t.name === call.function.name);
@@ -3474,10 +3566,10 @@
           const turnIsLocal = reply.evidence?.route === "local";
           const routeAllowsTrust = routePermitsLocalTools(replyRoute);
           const safeAutoApprove = Boolean(spec && "safe_auto_approve" in spec && spec.safe_auto_approve);
+          const neverAlways = isNeverAlwaysAllowTool(call.function.name, spec);
           // A browser tool saved as Always before that was refused still asks.
           const savedAlways =
-            (toolsHub?.state.always_allowed_tools ?? []).includes(call.function.name) &&
-            !isNeverAlwaysAllowTool(call.function.name);
+            (toolsHub?.state.always_allowed_tools ?? []).includes(call.function.name) && !neverAlways;
           const autoApproved = routeAllowsTrust && !isCapabilityTool && (
             safeAutoApprove || savedAlways || sessionApprovedTools.has(call.function.name));
           /** The operator's answer on the card; null when none was shown. */
@@ -3489,7 +3581,7 @@
           if (!autoApproved && (!isCapabilityTool || spec)) {
             const approvalSource = turnIsLocal ? source : `${source} · Requested by Trusted Circle`;
             const preview = toolArgsPreview(call.function.arguments);
-            const decision = await requestToolApproval(call, preview, displayName, approvalSource, !turnIsLocal);
+            const decision = await requestToolApproval(call, preview, displayName, approvalSource, neverAlways, !turnIsLocal);
             if (decision !== "deny") {
               runArgs = JSON.parse(preview.json);
               approvalGrant = decision;
@@ -3612,6 +3704,7 @@
 
         if (request.signal.aborted) cancelled = true;
         if (cancelled) break;
+        if (loadedNow && !ranTool && searchRounds < MAX_SEARCH_ROUNDS) searchRounds += 1;
         if (assistant.content && !assistant.content.endsWith("\n\n")) {
           assistant.content += "\n\n";
         }

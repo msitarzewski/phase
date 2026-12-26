@@ -3,6 +3,7 @@ import type { UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import type { TrustLabel } from "./api";
 import { artifactKind, bytesMatchMime, isBase64 } from "./capabilityArtifacts.ts";
+import { fitWireToBudget, toolRoom, type FitOptions, type FitResult } from "./contextManager.ts";
 import type {
   McpContextCatalog,
   McpPromptGetResult,
@@ -390,6 +391,24 @@ export function isPublicPoolChat(
   return false;
 }
 
+/** What a turn was built for: its prompt, tools and history fit nothing else. */
+export interface TurnScope {
+  model: string;
+  publicPool: boolean;
+}
+
+/**
+ * Why a turn built for `scope` must not send again, or null. The list of
+ * models refreshes while a turn waits, for an approval or a summary, and can
+ * then name a Public Pool model where a private one was.
+ */
+export function turnScopeProblem(scope: TurnScope, now: TurnScope): string | null {
+  if (scope.publicPool === now.publicPool && scope.model === now.model) return null;
+  return !scope.publicPool && now.publicPool
+    ? `Stopped before sending anything more: this chat was private, and ${now.model || "its model"} now runs on the Public Pool. Choose a model and send again.`
+    : "Stopped before sending anything more: the model for this chat changed. Check the selected model and send again.";
+}
+
 /** How far a reply left this device: higher is more exposed. */
 const ROUTE_EXPOSURE: Record<RouteClass, number> = {
   local: 0,
@@ -632,6 +651,8 @@ export interface ActiveToolSpec {
   display_name: string;
   source: string;
   safe_auto_approve: boolean;
+  /** Rust's answer, from the tool's original name: never offer "Always". */
+  never_always: boolean;
   definition: unknown;
 }
 
@@ -1027,9 +1048,11 @@ const NEVER_ALWAYS_TOOL_FRAGMENTS = ["navigate", "new_page", "evaluate_script"];
 
 /**
  * A browser navigation or page-script tool: allowed for one call or one chat,
- * never for every chat. MCP tools arrive as `mcp__<server>__<tool>`.
+ * never for every chat. MCP tools arrive as `mcp__<server>__<tool>`, where a
+ * long name is cut, so the tool's spec decides too when there is one.
  */
-export function isNeverAlwaysAllowTool(toolName: string): boolean {
+export function isNeverAlwaysAllowTool(toolName: string, spec?: object | null): boolean {
+  if (spec && "never_always" in spec && spec.never_always) return true;
   const name = toolName.toLowerCase().replaceAll("-", "_");
   const parts = name.split("__");
   return (
@@ -2567,6 +2590,214 @@ export function extractLeakedReActToolCall(
       name: nameVal,
       arguments: argsObj,
     },
+  };
+}
+
+export const TOOL_SEARCH_NAME = "tool_search";
+/** MCP definitions shorter than this in total are simply sent with every request. */
+export const TOOL_SEARCH_MIN_CHARS = 4000;
+/** A server with at most this many tools loads as a whole, so one search is enough. */
+export const TOOL_SEARCH_GROUP_MAX = 15;
+/** Leaves room for the introduction: lucidd refuses a tool description above 4 KiB. */
+const TOOL_LIST_MAX_BYTES = 3500;
+/** lucidd refuses a request with more tools, or with larger definitions in total. */
+export const MAX_REQUEST_TOOLS = 64;
+export const MAX_REQUEST_TOOL_BYTES = 64 * 1024;
+
+export interface ToolSearchPlan {
+  /** Sent in full with every request. */
+  direct: unknown[];
+  /** The `tool_search` definition, when some tools are only listed. */
+  search: unknown[];
+  /** Tools the model knows by name only until it loads them. */
+  deferred: ReadonlyMap<string, ActiveToolSpec>;
+}
+
+/** The first sentence of a tool's description, at most `maxChars` long. */
+function toolSummary(tool: ActiveToolSpec, maxChars: number): string {
+  const fn = isRecord(tool.definition) ? tool.definition.function : null;
+  const text = isRecord(fn) && typeof fn.description === "string" ? fn.description : "";
+  const sentence = text.replace(/\s+/g, " ").trim().split(/[.!?:](?:\s|$)/, 1)[0] ?? "";
+  return sentence.length > maxChars ? `${sentence.slice(0, maxChars).trimEnd()}…` : sentence;
+}
+
+/**
+ * The model reads every tool definition before it can answer, even a "Hi".
+ * Large MCP servers are therefore only listed, one line per tool, until the
+ * model loads them with `tool_search`; it then calls them by their own names.
+ * This is the client-executed tool search of the OpenAI, Anthropic and Google
+ * APIs. Their `defer_loading` flag is not used, because local chat templates
+ * ignore it and would still print every definition.
+ */
+export function planToolSearch(tools: readonly ActiveToolSpec[]): ToolSearchPlan {
+  const mcp = tools.filter((tool) => tool.name.startsWith("mcp__"));
+  const list =
+    JSON.stringify(mcp.map((tool) => tool.definition)).length < TOOL_SEARCH_MIN_CHARS
+      ? undefined
+      : [90, 40, 0]
+          .map((maxChars) =>
+            mcp
+              .map((tool) => {
+                const summary = maxChars > 0 ? toolSummary(tool, maxChars) : "";
+                return summary ? `- ${tool.name}: ${summary}` : `- ${tool.name}`;
+              })
+              .join("\n"),
+          )
+          .find((text) => utf8Length(text) <= TOOL_LIST_MAX_BYTES);
+  if (list === undefined) {
+    return { direct: tools.map((tool) => tool.definition), search: [], deferred: new Map() };
+  }
+  const deferred = new Map(mcp.map((tool) => [tool.name, tool]));
+  return {
+    direct: tools.filter((tool) => !deferred.has(tool.name)).map((tool) => tool.definition),
+    search: [
+      {
+        type: "function",
+        function: {
+          name: TOOL_SEARCH_NAME,
+          description: `Get the instructions for tools listed here, only when the request needs them. Then call them by name. Listed tools:\n${list}`,
+          parameters: {
+            type: "object",
+            properties: {
+              names: {
+                type: "array",
+                items: { type: "string" },
+                description: "Exact names from the list; ask for all you expect to need at once",
+              },
+            },
+            required: ["names"],
+          },
+        },
+      },
+    ],
+    deferred,
+  };
+}
+
+/** The function name of a tool definition. */
+export function toolDefinitionName(definition: unknown): string | null {
+  const fn = isRecord(definition) ? definition.function : null;
+  return isRecord(fn) && typeof fn.name === "string" ? fn.name : null;
+}
+
+/** Whether a request with these definitions, `name` just added, has room for them. */
+export type ToolsFit = (definitions: readonly unknown[], name: string) => boolean;
+
+/**
+ * Adds the loaded tools after the ones that are always sent, in the order they
+ * were loaded, so loading only ever appends. When the request would get too
+ * big for lucidd or the context window (`roomFor`), the last names in `load`
+ * go in first, and the tools loaded earliest make room for the newest.
+ */
+export function withLoadedTools(
+  definitions: readonly unknown[],
+  load: Iterable<string>,
+  deferred: ToolSearchPlan["deferred"],
+  roomFor: ToolsFit = () => true,
+): unknown[] {
+  const fixed: unknown[] = [];
+  const names = new Set<string>();
+  for (const definition of definitions) {
+    const name = toolDefinitionName(definition);
+    if (name !== null && deferred.has(name)) names.add(name);
+    else fixed.push(definition);
+  }
+  const wanted = [...load].filter((name) => deferred.has(name));
+  for (const name of wanted) names.add(name);
+  let count = 0;
+  let bytes = 0;
+  const fits = (definition: unknown) => {
+    const size = utf8Length(JSON.stringify(definition));
+    if (count >= MAX_REQUEST_TOOLS || bytes + size > MAX_REQUEST_TOOL_BYTES) return false;
+    count += 1;
+    bytes += size;
+    return true;
+  };
+  const always = fixed.filter(fits);
+  const kept = new Set<string>();
+  const withKept = (extra?: string) => [
+    ...always,
+    ...[...names].filter((name) => kept.has(name) || name === extra).map((name) => deferred.get(name)!.definition),
+  ];
+  for (const name of new Set([...wanted.reverse(), ...[...names].reverse()])) {
+    if (roomFor(withKept(name), name) && fits(deferred.get(name)!.definition)) kept.add(name);
+  }
+  return withKept();
+}
+
+/** `fitWireToBudget`, but loaded tools leave the request before it is given up. */
+export function fitRequest(
+  wire: readonly ChatRequestMessage[],
+  tools: unknown[],
+  deferred: ToolSearchPlan["deferred"],
+  options: FitOptions,
+): { fit: FitResult; tools: unknown[] } {
+  const fit = fitWireToBudget(wire, { ...options, tools });
+  if (fit.fits || deferred.size === 0) return { fit, tools };
+  const kept = withLoadedTools(tools, [], deferred, toolRoom(wire, options).fits);
+  return { fit: fitWireToBudget(wire, { ...options, tools: kept }), tools: kept };
+}
+
+export interface ToolSearchResult {
+  /** The tool result for the model. */
+  answer: string;
+  /** Loaded tools, offered from the next request on. */
+  load: string[];
+  /** The definitions to send from the next request on. */
+  definitions: unknown[];
+}
+
+/**
+ * Answers a `tool_search` call, or a call to a tool that is listed but was not
+ * offered yet (written out as JSON text: lucidd itself refuses a real call to a
+ * tool the request did not declare). Returns `null` for every other call.
+ * Nothing runs here. The tools asked for only have to fit (`fits`); the rest of
+ * their server, and tools loaded before, stay while there is room to spare.
+ */
+export function answerToolSearch(
+  call: ChatToolCall,
+  deferred: ToolSearchPlan["deferred"],
+  offered: ReadonlySet<string>,
+  definitions: readonly unknown[],
+  room: { fits: ToolsFit; spare: ToolsFit } = { fits: () => true, spare: () => true },
+): ToolSearchResult | null {
+  const { name, arguments: args } = call.function;
+  let wanted: unknown[];
+  if (name === TOOL_SEARCH_NAME && deferred.size > 0) {
+    const names = isRecord(args) ? args.names : undefined;
+    wanted = Array.isArray(names) ? names : [names];
+  } else if (deferred.has(name) && !offered.has(name)) {
+    wanted = [name];
+  } else {
+    return null;
+  }
+  const asked = new Set<string>();
+  const related = new Set<string>();
+  for (const item of wanted) {
+    const tool = typeof item === "string" ? deferred.get(item.trim()) : undefined;
+    if (!tool) continue;
+    asked.add(tool.name);
+    const server = [...deferred.values()].filter((other) => other.source === tool.source);
+    if (server.length <= TOOL_SEARCH_GROUP_MAX) for (const each of server) related.add(each.name);
+  }
+  // The tools asked for go last, so they stay when not everything fits.
+  const wantedNames = [...[...related].filter((each) => !asked.has(each)), ...asked];
+  const next = withLoadedTools(definitions, wantedNames, deferred, (tools, each) =>
+    (asked.has(each) ? room.fits : room.spare)(tools, each),
+  );
+  const sent = new Set(next.map(toolDefinitionName));
+  const load = wantedNames.filter((each) => sent.has(each));
+  const tooLarge = [...asked].filter((each) => !sent.has(each));
+  const answer = [
+    load.length > 0 ? `Loaded: ${load.join(", ")}. Nothing has run yet: call them now by name.` : "",
+    tooLarge.length > 0
+      ? `Not loaded, because the context window has no room left for them: ${tooLarge.join(", ")}. Answer without them and tell the user.`
+      : "",
+  ].filter(Boolean);
+  return {
+    answer: answer.join(" ") || `No such tool. Listed tools: ${[...deferred.keys()].join(", ")}`,
+    load,
+    definitions: next,
   };
 }
 

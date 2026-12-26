@@ -12,6 +12,7 @@ import {
   formatProvenanceToolsBadge,
   isEvidenceVerified,
   isPublicPoolChat,
+  turnScopeProblem,
   mergeTurnEvidence,
   normalizeEvidence,
   parseRouteClass,
@@ -185,6 +186,19 @@ describe("local tools", () => {
 });
 
 describe("saved chats", () => {
+
+  test("a turn stops when the chat is no longer what it was built for", () => {
+    const own = { model: "llama3", publicPool: false };
+    assert.equal(turnScopeProblem(own, { ...own }), null);
+    // The same name can move to the Public Pool while an approval waits.
+    const moved = { model: "llama3", publicPool: isPublicPoolChat("llama3", ["llama3"], [evidence("local", "local")]) };
+    assert.match(turnScopeProblem(own, moved) ?? "", /this chat was private, and llama3 now runs on the Public Pool/);
+    assert.match(turnScopeProblem(own, { model: "pool/x", publicPool: true }) ?? "", /Public Pool/);
+    assert.match(turnScopeProblem(own, { model: "", publicPool: true }) ?? "", /its model now runs/);
+    assert.match(turnScopeProblem(own, { model: "qwen3", publicPool: false }) ?? "", /the model for this chat changed/);
+    assert.match(turnScopeProblem({ model: "pool/x", publicPool: true }, own) ?? "", /the model for this chat changed/);
+  });
+
   test("route and verification survive a save and reload", () => {
     for (const route of ROUTES) {
       for (const verification of VERIFICATIONS) {
