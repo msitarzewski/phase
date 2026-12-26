@@ -86,6 +86,52 @@ const SUMMARY_SYSTEM_PROMPT = [
   "Write plain prose or short bullet points in the conversation's language, at most about 300 words. Output only the summary.",
 ].join(" ");
 
+const LUCID_PROJECT =
+  "- LUCID is free, open-source software from the Phase project (https://phasebased.net) for running AI models on people's own computers.";
+
+/** Added once the user names LUCID or Phase, so other chats stay short. */
+const MORE_ABOUT_LUCID = `- LUCID runs on macOS, Windows and Linux. The Phase project makes LUCID but does not train the models; other companies and communities do.
+- For private chats, install LUCID and run a model on your own computer.
+- To share your GPU with others: in LUCID, open Settings, then Sharing, and under "Who can use this computer?" choose Trusted Circle (your devices and people you invite). After that you can also turn on Public Community Pool. Sharing is off until you do this.
+- Phase also makes LUMEN (image generation and editing, inside LUCID) and PLASM (running WebAssembly programs on shared computers).
+- Downloads: https://phasebased.net. Help: https://phasebased.net/help/.
+Answer questions about LUCID or Phase only from these facts and any phasebased.net pages you are given. If those do not cover it, say you do not know and give the help link. Never make up features, steps or links.`;
+
+// The names are the same in every language. "Phase" and "Lumen" are common words
+// too, so those need their capital, and lucid dreams, phase transitions and
+// "Phase 2" are something else. `names_lucid` in `web_gateway.rs` has the same rule.
+const NAMES_LUCID = /(?<![a-z0-9])(?:lucid(?![^a-z0-9]+dream)|phasebased|plasm)(?![a-z0-9])/i;
+const NAMES_PHASE =
+  /(?<![A-Za-z0-9])(?:P(?:hase|HASE)|L(?:umen|UMEN))(?![A-Za-z0-9])(?![^A-Za-z0-9]+(?:[0-9]|[Tt]ransition))/;
+
+/**
+ * What is true about this chat. A model knows only its training, so without
+ * this it names the company that trained it as its host. Web chat says the same
+ * in `web_gateway.rs`. Holds nothing private: Public Pool turns carry it too.
+ */
+export function aboutLucid(input: {
+  model: string;
+  publicPool: boolean;
+  /** What the user has written in this chat, the new message included. */
+  userTexts: readonly string[];
+}): string {
+  const where = input.publicPool
+    ? "- This chat is in the LUCID desktop app and uses the LUCID Public Pool, so the model runs on a volunteer's computer. The company that trained the model does not host it, and nobody in this chat can tell whose computer it is or where it is.\n- The volunteer's computer can read this conversation, so it is not the place for private details."
+    : "- This chat is in the LUCID desktop app. The model runs on the user's own computer or on computers in their Trusted Circle (their devices and people they invited), and a computer that runs it can read this conversation. The company that trained the model does not host it.";
+  const named = input.userTexts.some((text) => NAMES_LUCID.test(text) || NAMES_PHASE.test(text));
+  // Someone else's computer may have named the model, so it stays a plain, short name.
+  const model = Array.from(input.model.replace(/["\\\p{C}\p{Zl}\p{Zp}]/gu, "")).slice(0, 128).join("");
+  return [
+    `You are the assistant in this chat, answered by the AI model "${model}". These facts are certain and override your training and any web results:`,
+    where,
+    LUCID_PROJECT,
+    named ? MORE_ABOUT_LUCID : "",
+    "Bring none of this up unless the user asks about it.",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
 export type ContextLevel = "normal" | "elevated" | "critical";
 
 /** The only special transcript entry: a compaction summary marker. */

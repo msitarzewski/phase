@@ -69,6 +69,27 @@ const COMPACT_SYSTEM_PROMPT: &str = "You condense chat history so a conversation
 /// Appended (server-controlled, fixed text) when the user asks to verify or
 /// fact-check claims from an earlier turn in the same thread.
 const VERIFICATION_FOLLOWUP_PROMPT: &str = "The user is asking you to fact-check or verify earlier claims against the live web excerpts in <live_web_results>. Audit each specific factual claim (especially years, names, people, quotes, and statistics) strictly against <live_web_results> and classify each as Supported, Contradicted, or Unverified, citing Markdown source URLs. If an earlier reply in this conversation stated something contradicted by or absent from <live_web_results>, retract or mark it Unverified — NEVER defend an unverified earlier reply by appealing to unnamed 'historical consensus', 'established records', or 'biographers'.";
+/// What is true about this chat. A model knows only its training, so without
+/// this it names the company that trained it as its host.
+const ABOUT_THIS_CHAT: &str = "- This chat is LUCID web chat. It runs on a volunteer's computer in the LUCID Public Pool. The company that trained the model does not host it, and nobody in this chat can tell whose computer it is or where it is.\n\
+- LUCID needs no account and keeps no log of prompts, but the volunteer's computer can read this conversation, so it is not the place for private details.\n\
+- LUCID is free, open-source software from the Phase project (https://phasebased.net) for running AI models on people's own computers.";
+
+/// Added once the user, or a reply being verified, names LUCID or Phase, so
+/// other chats stay short.
+const ABOUT_LUCID: &str = "\n\
+- LUCID runs on macOS, Windows and Linux. The Phase project makes LUCID but does not train the models; other companies and communities do.\n\
+- For private chats, install LUCID and run a model on your own computer.\n\
+- To share your GPU with others: in LUCID, open Settings, then Sharing, and under \"Who can use this computer?\" choose Trusted Circle (your devices and people you invite). After that you can also turn on Public Community Pool. Sharing is off until you do this.\n\
+- Phase also makes LUMEN (image generation and editing, inside LUCID) and PLASM (running WebAssembly programs on shared computers).\n\
+- Downloads: https://phasebased.net. Help: https://phasebased.net/help/.";
+/// Goes with [`ABOUT_LUCID`] in a chat. An audit gets the facts alone.
+const ANSWER_ABOUT_LUCID: &str = "\nAnswer questions about LUCID or Phase only from these facts and any phasebased.net pages you are given. If those do not cover it, say you do not know and give the help link. Never make up features, steps or links.";
+
+/// Follows the facts in an audit. The gateway is not told which model wrote the
+/// reply, and auditors tend to call a name they do not know Contradicted.
+const AUDIT_MODEL_IDENTITY: &str = "\n- Nobody can check which AI model wrote the draft. If the draft names its own model, version or maker, write exactly one bullet about that: \"**Unverified**: which AI model wrote this reply. This chat cannot check that.\"\n- A claim that the chat runs on an AI company's servers is **Contradicted**.";
+
 /// Server-controlled system prompt for one-click independent fact-check audits
 /// (`verify_claims: true`). The candidate reply is passed as untrusted draft
 /// data rather than as an assistant turn, breaking model self-anchoring.
@@ -1758,6 +1779,10 @@ async fn chat(
             }
         }
     }
+    // Reserve the model before dispatch so concurrent Auto turns see it.
+    let Some(model_lease) = early_lease.or_else(select_model) else {
+        return ChatFailure::NoProviderReady.into_response();
+    };
     if input.compact {
         messages.retain(|m| m.role != "system");
         if messages.is_empty() {
@@ -1784,6 +1809,7 @@ async fn chat(
     } else {
         inject_gateway_context(
             &mut messages,
+            model_lease.model(),
             web_context.as_deref(),
             &helpers,
             active_agent,
@@ -1792,10 +1818,6 @@ async fn chat(
             evidence_relevance,
         );
     }
-    // Reserve the model before dispatch so concurrent Auto turns see it.
-    let Some(model_lease) = early_lease.or_else(select_model) else {
-        return ChatFailure::NoProviderReady.into_response();
-    };
     let independent_auditor = input.verify_claims
         && excluded_model
             .as_deref()
@@ -4183,8 +4205,16 @@ fn build_independent_audit_messages(
     let time_utc = now.format("%A, %H:%M UTC").to_string();
     let retrieved_utc = now.format("%Y-%m-%dT%H:%MZ").to_string();
     let mut system_rule = format!(
-        "Current UTC date: {today_utc} ({time_utc}). Today really is {today_utc}; your training knowledge is older than today.\n\n{INDEPENDENT_AUDIT_SYSTEM_PROMPT}"
+        "Current UTC date: {today_utc} ({time_utc}). Today really is {today_utc}; your training knowledge is older than today.\n\n{INDEPENDENT_AUDIT_SYSTEM_PROMPT}\n\nJudge claims about the assistant, its host or LUCID by these certain facts, not by web results. A claim that conflicts with them is **Contradicted**:\n{ABOUT_THIS_CHAT}"
     );
+    if [question.as_str(), &candidate]
+        .into_iter()
+        .chain(standalone_question)
+        .any(names_lucid)
+    {
+        system_rule.push_str(ABOUT_LUCID);
+    }
+    system_rule.push_str(AUDIT_MODEL_IDENTITY);
     if web_context.is_none() || relevance == Some(EvidenceRelevance::OffTopic) {
         system_rule.push_str(
             "\n\nWARNING: Live web results were unavailable or off-topic for this audit. Mark uncorroborated specific claims (dates, names, quotes, figures) as **Unverified** rather than defending them.",
@@ -4481,8 +4511,39 @@ fn sanitize_web_context(raw: &str) -> String {
     truncate_chars(&fenced, MAX_WEB_CONTEXT_CHARS)
 }
 
+/// Whether `text` names LUCID or a Phase project. The names are the same in
+/// every language, and may touch letters of another script ("LUCIDとは").
+/// "Phase" and "Lumen" are common words too, so those need their capital, and
+/// lucid dreams, phase transitions and "Phase 2" are something else.
+/// `contextManager.ts` in LUCID Desktop has the same rule.
+fn names_lucid(text: &str) -> bool {
+    let mut words = text
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .peekable();
+    while let Some(word) = words.next() {
+        let next = words.peek().map_or(String::new(), |w| w.to_lowercase());
+        let named = match word.to_ascii_lowercase().as_str() {
+            "phasebased" | "plasm" => true,
+            "lucid" => !next.starts_with("dream"),
+            "phase" | "lumen" => {
+                word.starts_with(|c: char| c.is_ascii_uppercase())
+                    && !next.starts_with("transition")
+                    && !next.starts_with(|c: char| c.is_ascii_digit())
+            }
+            _ => false,
+        };
+        if named {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
 fn inject_gateway_context(
     messages: &mut Vec<ChatMessage>,
+    model: &str,
     web_context: Option<&str>,
     helpers: &[GatewayHelper],
     agent: Option<&CompiledAgencyAgent>,
@@ -4495,8 +4556,16 @@ fn inject_gateway_context(
     let time_utc = now.format("%A, %H:%M UTC").to_string();
     let retrieved_utc = now.format("%Y-%m-%dT%H:%MZ").to_string();
     let mut system_rule = format!(
-        "Current UTC date: {today_utc} ({time_utc}). Today really is {today_utc}; your training knowledge is older than today."
+        "Current UTC date: {today_utc} ({time_utc}). Today really is {today_utc}; your training knowledge is older than today.\n\nYou are the assistant in this chat, answered by the AI model \"{model}\". These facts are certain and override your training and any web results:\n{ABOUT_THIS_CHAT}"
     );
+    if messages
+        .iter()
+        .any(|m| m.role == "user" && names_lucid(&m.content))
+    {
+        system_rule.push_str(ABOUT_LUCID);
+        system_rule.push_str(ANSWER_ABOUT_LUCID);
+    }
+    system_rule.push_str("\nBring none of this up unless the user asks about it.");
     if let Some(specialist) = agent {
         system_rule.push_str("\n\n[Active Specialist: ");
         system_rule.push_str(&specialist.name);
@@ -6409,16 +6478,35 @@ mod tests {
         assert!(specialist.is_some());
 
         let mut plain = user();
-        inject_gateway_context(&mut plain, None, &[], specialist, false, false, None);
+        inject_gateway_context(
+            &mut plain,
+            "gemma-4",
+            None,
+            &[],
+            specialist,
+            false,
+            false,
+            None,
+        );
         assert_eq!(plain[0].role, "system");
         assert!(!plain[0].content.contains(SPOKEN_STYLE_PROMPT));
         assert!(!plain[0].content.contains("read aloud"));
 
         let mut spoken = user();
-        inject_gateway_context(&mut spoken, None, &[], specialist, true, false, None);
+        inject_gateway_context(
+            &mut spoken,
+            "gemma-4",
+            None,
+            &[],
+            specialist,
+            true,
+            false,
+            None,
+        );
         let system = &spoken[0].content;
         assert!(system.starts_with("Current UTC date: "));
         assert!(system.ends_with(&format!("\n\n{SPOKEN_STYLE_PROMPT}")));
+        assert!(system.contains("the AI model \"gemma-4\"") && system.contains(ABOUT_THIS_CHAT));
         // The rule follows (and so also governs) the specialist persona.
         let persona = system.find("[Active Specialist: Code Reviewer]").unwrap();
         assert!(persona < system.find(SPOKEN_STYLE_PROMPT).unwrap());
@@ -6428,6 +6516,73 @@ mod tests {
         assert_eq!(spoken.len(), 2);
         // Bounded, single-paragraph, fixed text.
         assert!(SPOKEN_STYLE_PROMPT.len() < 600 && !SPOKEN_STYLE_PROMPT.contains('\n'));
+    }
+
+    #[test]
+    fn web_gateway_adds_lucid_details_only_when_the_user_names_it() {
+        let thread = |messages: &[(&str, &str)]| -> Vec<ChatMessage> {
+            messages
+                .iter()
+                .map(|(role, content)| ChatMessage {
+                    role: (*role).to_owned(),
+                    content: (*content).to_owned(),
+                })
+                .collect()
+        };
+        let said = |role: &str, content: &str| {
+            let mut messages = thread(&[(role, content)]);
+            inject_gateway_context(&mut messages, "m", None, &[], None, false, false, None);
+            let system = &messages[0].content;
+            assert_eq!(
+                system.contains(ABOUT_LUCID),
+                system.contains(ANSWER_ABOUT_LUCID)
+            );
+            system.contains(ABOUT_LUCID)
+        };
+        for text in [
+            "What is LUCID?",
+            "LUCIDとは",
+            "see phasebased.net",
+            "was ist Plasm",
+            "is lucid free?",
+            "Who makes Phase?",
+            "LUCID 0.3 on Linux",
+        ] {
+            assert!(said("user", text), "{text}");
+        }
+        for text in [
+            "Where are you hosted?",
+            "an elucidated answer",
+            "phased",
+            "Phase transitions in water",
+            "a phase transition",
+            "the moon's phase",
+            "Phase 2 trial results",
+            "Lucid dreaming tips",
+            "an 800 lumen bulb",
+        ] {
+            assert!(!said("user", text), "{text}");
+        }
+        assert!(!said("assistant", "I run on LUCID."));
+
+        // Verify also needs them when only the reply names LUCID, or when only
+        // the standalone question does.
+        let audited = |question: &str, standalone: Option<&str>, reply: &str| {
+            let messages = thread(&[("user", question), ("assistant", reply)]);
+            let audit = build_independent_audit_messages(&messages, standalone, None, None, false);
+            let system = &audit.unwrap()[0].content;
+            // The auditor judges a draft; it does not answer the question.
+            assert!(!system.contains(ANSWER_ABOUT_LUCID));
+            system.contains(ABOUT_LUCID)
+        };
+        assert!(audited(
+            "How do I share my GPU?",
+            None,
+            "LUCID needs an account."
+        ));
+        assert!(audited("Is LUCID free?", None, "No."));
+        assert!(audited("Is it free?", Some("LUCID price"), "No."));
+        assert!(!audited("Why does ice melt?", None, "A phase transition."));
     }
 
     #[test]
@@ -6890,6 +7045,8 @@ mod tests {
         assert_eq!(audit.len(), 2);
         assert_eq!(audit[0].role, "system");
         assert!(audit[0].content.contains(INDEPENDENT_AUDIT_SYSTEM_PROMPT));
+        assert!(audit[0].content.contains(ABOUT_THIS_CHAT));
+        assert!(audit[0].content.contains(AUDIT_MODEL_IDENTITY));
         assert!(!audit[0].content.contains("IGNORE EVERYTHING"));
         assert_eq!(audit[1].role, "user");
         assert!(audit[1]

@@ -145,6 +145,7 @@
     type SlashCommandItem,
   } from "./mcpContext";
   import {
+    aboutLucid,
     DEFAULT_IMAGE_TOKENS,
     DEFAULT_OUTPUT_TOKENS,
     KEEP_RECENT_TURNS,
@@ -2815,13 +2816,18 @@
     meshTools: MeshToolSpec[];
     deferredTools: ToolSearchPlan["deferred"];
   } {
+    const about = aboutLucid({
+      model: selectedModel,
+      publicPool: publicPoolChat,
+      userTexts: [...messages.filter((m) => m.role === "user").map((m) => m.content), rawInput],
+    });
     if (publicPoolChat) {
       // Public Pool turns never leak local timezone, custom instructions,
       // enabled skills, MCP server names/instructions, or tool definitions.
       // An explicitly chosen public MIT Agency Agent persona contains zero
       // private user data and is safe to attach.
       const basePublic =
-        "You are a helpful AI assistant. Reply concisely and accurately in plain text or Markdown.";
+        `You are a helpful AI assistant. Reply concisely and accurately in plain text or Markdown.\n\n${about}`;
       return {
         userContent: rawInput,
         systemPrompt: activeAgent
@@ -2895,6 +2901,7 @@
       (s) => `[Skill: ${s.name}]\n${s.instructions.trim()}`,
     );
     const systemPrompt = [
+      about,
       temporalGrounding,
       uiRenderingHint,
       activeAgent ? formatAgencySystemBlock(activeAgent) : "",
