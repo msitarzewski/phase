@@ -2919,10 +2919,10 @@ async fn web_gateway_new_questions_send_no_earlier_detail_to_the_search_provider
         "Tell me about Project Orchid",
         "Project Orchid moves the Austin office. Dana Reyes leads it.",
     ];
-    let booking = ["My Tokyo booking code is QZX713", "Noted."];
+    let booking = ["My Tokyo booking code is TOKYO713", "Noted."];
     let tokyo = "What is the population of Tokyo?";
 
-    // The model adds what was said earlier: the question is searched as typed.
+    // Whatever the model would add from earlier, the question goes out as typed.
     for rewrite in [
         "Project Orchid Dana Reyes Tokyo population",
         "Project Orchid population",
@@ -2930,26 +2930,35 @@ async fn web_gateway_new_questions_send_no_earlier_detail_to_the_search_provider
     ] {
         assert_eq!(searched(orchid, tokyo, Some(rewrite), None).await, [tokyo]);
     }
-    // An earlier message that shares a word is no retry, with or without a good
-    // rewrite, nor when the page wrote the search.
+    let code = Some("Tokyo population TOKYO713");
+    assert_eq!(searched(booking, tokyo, code, None).await, [tokyo]);
+    // An earlier message that shares a word is no retry, nor when the page wrote
+    // the search.
     assert_eq!(searched(booking, tokyo, None, None).await, [tokyo]);
-    assert_eq!(
-        searched(booking, tokyo, Some("Tokyo population"), None).await,
-        ["Tokyo population"]
-    );
     assert_eq!(
         searched(booking, tokyo, None, Some("Tokyo residents")).await,
         ["Tokyo residents", tokyo]
     );
     // "Retry" or "verify" as a topic does not ask for the earlier question.
-    let policy = "What is the AWS retry policy?";
-    for topic in [policy, "How to verify email?"] {
+    for topic in [
+        "What is a retry policy?",
+        "What is the AWS retry policy?",
+        "Retry: what is the population of Peru?",
+        "How to verify email?",
+        "How do I verify that a PDF is signed?",
+        "Check this Tokyo hotel price",
+        "Verify that Peru has a king",
+        "verify 東京の人口",
+    ] {
         assert_eq!(searched(booking, topic, None, None).await, [topic]);
+        assert_eq!(
+            searched(booking, topic, None, Some("backoff rules")).await[0],
+            "backoff rules",
+            "{topic}"
+        );
+        let asked = searched(booking, topic, None, Some("backoff rules")).await;
+        assert!(asked[1..].iter().all(|q| q == topic), "{asked:?}");
     }
-    assert_eq!(
-        searched(booking, policy, None, Some("AWS backoff")).await,
-        ["AWS backoff", policy]
-    );
 
     // A follow-up borrows its subject, but not everything around it.
     assert_eq!(
