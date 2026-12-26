@@ -819,7 +819,7 @@ pub const DEFAULT_CONFIG_TOML: &str = r#"# LUCID operator policy
 auto_pause_on_battery = true
 
 # Pause serving remote requests when any monitored thermal sensor crosses
-# this temperature in Celsius. Comment out to disable thermal-based pause.
+# this temperature in Celsius. Set to inf to disable thermal-based pause.
 auto_pause_on_thermal_threshold_c = 75.0
 
 # How many GiB of VRAM to keep free for local work. Informational at the
