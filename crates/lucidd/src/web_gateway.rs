@@ -3443,6 +3443,12 @@ impl OwnWords {
                         open |= !is_name && !completed;
                     }
                     "and" if i == 0 => open = true,
+                    // "In Le Sserafim." answers or corrects, and asks nothing.
+                    "in" | "by" | "from" | "for" | "at" | "on" | "of" | "with"
+                        if i == 0 && !message.contains('?') =>
+                    {
+                        open = true;
+                    }
                     "about" if matches!(before, "what" | "how") => open = true,
                     _ if small(word) || is_meta_verification_word(word) => {}
                     _ => {
@@ -6737,6 +6743,7 @@ mod tests {
             "when did that team start?",
             "what about Tokyo?",
             "And Tokyo?",
+            "lol. In Tokyo.",
             "WHO ARE THE MEMBERS?",
             "¿Quiénes son los miembros?",
             "Was kostet es?",
