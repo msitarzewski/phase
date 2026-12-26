@@ -3236,6 +3236,11 @@ function queryListField(v) {
   if (!Array.isArray(v)) return [];
   return v.filter(q => typeof q === "string" && q.trim().length > 0).map(q => q.trim().slice(0, 180)).slice(0, 3);
 }
+// What a follow-up meant in its chat, as the gateway reported it with the reply.
+// Verify sends this instead of the chat itself.
+function standaloneQuestionField(v) {
+  return typeof v === "string" ? Array.from(v.trim()).slice(0, 180).join("") : "";
+}
 function relevanceField(v) {
   return typeof v === "string" && PROV_RELEVANCES.includes(v) ? v : "";
 }
@@ -4111,7 +4116,8 @@ function loadSavedChat(record) {
             if (item.verifyMode !== true) {
               const qForVerify = lastSavedUserText;
               const authorForVerify = savedProv ? savedProv.resolvedModel : "";
-              createVerifyButton(receipt.actions, () => ({question: qForVerify, answer: savedText, authorModel: authorForVerify}));
+              const standaloneForVerify = standaloneQuestionField(item.standaloneQuestion);
+              createVerifyButton(receipt.actions, () => ({question: qForVerify, standaloneQuestion: standaloneForVerify, answer: savedText, authorModel: authorForVerify}));
             }
           }
         }
@@ -5593,6 +5599,7 @@ async function verifyReplyClaims(ctx) {
     auditMessages.push({role: "assistant", content: answer});
     const chatPayload = {model: "auto", messages: auditMessages, web_search: true, verify_claims: true};
     if (authorModel) chatPayload.exclude_model = authorModel;
+    if (question && ctx.standaloneQuestion) chatPayload.standalone_question = ctx.standaloneQuestion;
     if (voicePrefs.spokenStyle) chatPayload.spoken_style = true;
     const res = await fetch("/api/gateway/chat", {
       method: "POST", headers: reqHeaders,
@@ -6535,9 +6542,10 @@ async function chat(overrideContent = null) {
   receipt.setStatus(useWeb ? t("searchingWebChip") : t("streamingPendingChip"));
   const listenBtn = createListenButton(reply.box, receipt.actions, () => rawReply);
   listenBtn.hidden = true; // shown once the reply is complete (or while auto-read speaks it)
-  let resolvedModelForVerify = "";
+  let resolvedModelForVerify = "", standaloneQuestion = "";
   const verifyBtn = createVerifyButton(receipt.actions, () => ({
     question: content,
+    standaloneQuestion,
     answer: rawReply,
     authorModel: resolvedModelForVerify,
   }));
@@ -6646,6 +6654,7 @@ async function chat(overrideContent = null) {
         evidenceRelevance: capturedRelevance,
       });
       resolvedModelForVerify = prov.resolvedModel;
+      standaloneQuestion = standaloneQuestionField(event.standalone_question);
       const elapsed = prov.latencyMs !== null ? " · " + formatDecimal(prov.latencyMs / 1000, 1) + "s" : "";
       finalVerified = prov.verification === "receipt_verified" || prov.verification === "spot_checked";
       finalChipText = t("publicPool") + " · " + verificationText(prov.verification) + elapsed;
@@ -6664,7 +6673,7 @@ async function chat(overrideContent = null) {
           {role:"user", content},
           {
             role:"assistant", label, content:rawReply, sources:capturedSources, provider:capturedProvider,
-            webQueries:capturedQueries, evidenceRelevance:capturedRelevance,
+            webQueries:capturedQueries, evidenceRelevance:capturedRelevance, standaloneQuestion,
             helpers:capturedHelpers.filter(h => !h.voice).map(h => ({kind: h.kind, text: h.text})),
             chipText:finalChipText, verified:finalVerified, verification:prov.verification, resolvedModel:prov.resolvedModel,
             queueWaitMs:prov.queueWaitMs, ttftMs:prov.ttftMs, generationMs:prov.generationMs, latencyMs:prov.latencyMs,

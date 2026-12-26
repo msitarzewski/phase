@@ -367,7 +367,11 @@ pub(super) async fn handle_chat_completions(
     let (decision, cid, resolved) = if public_only {
         let (decision, cid) = state
             .router
-            .route_public_turn(&model, parse_public_turn(&headers))
+            .route_public_turn(
+                &model,
+                parse_public_turn(&headers),
+                parse_truthy_header(&headers, HEADER_PUBLIC_TURN_CONTINUES),
+            )
             .await;
         (decision, cid, None)
     } else {

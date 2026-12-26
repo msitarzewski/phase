@@ -250,16 +250,19 @@ async fn requests_of_one_public_turn_stay_with_one_provider() {
         ..Default::default()
     }))
     .with_public_transport(controller.clone());
-    let pick = |turn: Option<&'static str>| {
+    let route = |turn: Option<&'static str>, continues: bool| {
         let router = &router;
         async move {
-            match router.route_public_turn("shared", turn).await.0.via {
+            let decision = router.route_public_turn("shared", turn, continues).await.0;
+            match decision.via {
                 RouteVia::PublicPool { peer_id } => Some(peer_id),
                 RouteVia::Refused { .. } => None,
                 via => panic!("not a public route: {via:?}"),
             }
         }
     };
+
+    let pick = |turn: Option<&'static str>| route(turn, false);
 
     let first = pick(Some("turn-1")).await.unwrap();
     // The first provider gets busy, so other requests now prefer the second.
@@ -269,26 +272,49 @@ async fn requests_of_one_public_turn_stay_with_one_provider() {
     assert_eq!(pick(Some("turn-1")).await, Some(first));
     assert_eq!(pick(Some("turn-2")).await, Some(other));
 
+    // Two first requests at once: the later one gets the earlier one's provider.
+    assert_eq!(router.bind_public_turn("turn-1", other), Some(first));
+    assert_eq!(router.public_turn_provider("turn-1"), Some(first));
+
     // A turn whose provider is gone is refused, never sent to the other one.
     let gone = PeerId::random();
-    router.remember_public_turn("turn-3", gone);
+    assert_eq!(router.bind_public_turn("turn-3", gone), Some(gone));
     assert_eq!(pick(Some("turn-3")).await, None);
     assert_eq!(pick(None).await, Some(other));
 
-    // Memory stays bounded; the oldest turn is dropped first.
+    // So is the next request of a turn that nothing here remembers.
+    assert_eq!(route(Some("turn-1"), true).await, Some(first));
+    assert_eq!(route(Some("turn-4"), true).await, None);
+    assert_eq!(router.public_turn_provider("turn-4"), None);
+
+    // Memory stays bounded, but never by forgetting a live turn: when it is
+    // full a new turn is refused, and those under way keep their provider.
     for i in 0..MAX_TRACKED_PUBLIC_TURNS {
-        router.remember_public_turn(&format!("filler-{i}"), other);
+        router.bind_public_turn(&format!("filler-{i}"), other);
     }
     assert_eq!(
         router.public_turns.lock().unwrap().len(),
         MAX_TRACKED_PUBLIC_TURNS
     );
-    assert_eq!(router.public_turn_provider("turn-1"), None);
-    assert_eq!(router.public_turn_provider("filler-0"), Some(other));
-    // The second request of a turn pushes nobody else out.
-    router.remember_public_turn("filler-4095", other);
-    assert_eq!(router.public_turn_provider("filler-0"), Some(other));
-    assert_eq!(router.public_turn_provider("filler-4095"), Some(other));
+    assert_eq!(pick(Some("turn-5")).await, None);
+    assert_eq!(route(Some("turn-1"), true).await, Some(first));
+    assert_eq!(pick(None).await, Some(other));
+
+    // Expired turns make room.
+    if let Some(expired) =
+        std::time::Instant::now().checked_sub(PUBLIC_TURN_TTL + Duration::from_secs(1))
+    {
+        let filler = router
+            .public_turns
+            .lock()
+            .unwrap()
+            .get_mut("filler-0")
+            .map(|entry| {
+                entry.1 = expired;
+            });
+        assert!(filler.is_some());
+        assert_eq!(pick(Some("turn-5")).await, Some(other));
+    }
     controller.shutdown().await;
 }
 
