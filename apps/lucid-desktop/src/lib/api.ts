@@ -547,7 +547,7 @@ export interface ClusterQuorumHelper {
   label: string;
   slices: number;
   backend: string | null;
-  status: "online" | "stale" | "refused" | "update_required" | string;
+  status: "online" | "stale" | "refused" | "in_use" | "update_required" | string;
   usable_bytes?: number;
   hardware_summary?: string | null;
 }

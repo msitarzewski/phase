@@ -1240,7 +1240,11 @@ struct SettingsPatch {
     manual_pause: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     auto_pause_on_battery: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
     thermal_limit_c: Option<Option<f32>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cluster_enabled: Option<bool>,
@@ -6207,6 +6211,11 @@ mod tests {
         assert_eq!(cleared.cluster_helper_budget_bytes, Some(None));
         assert_eq!(cleared.cluster_tensor_split, Some(None));
         assert_eq!(cleared.daemon_payload().unwrap(), Some(clear));
+        let limit_off = json!({"thermal_limit_c": null});
+        assert_eq!(
+            parse(limit_off.clone()).daemon_payload().unwrap(),
+            Some(limit_off)
+        );
 
         let set = json!({
             "cluster_helper_budget_bytes": 17_179_869_184u64,

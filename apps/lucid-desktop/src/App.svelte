@@ -379,7 +379,10 @@
     return parts.length > 0 ? parts.join(" · ") : null;
   }
 
-  function peerStatusHint(peerId: string): { text: string; tone: "warn" | "danger" } | null {
+  function peerStatusHint(
+    peerId: string,
+    connected: boolean,
+  ): { text: string; tone: "warn" | "danger" } | null {
     const meta = peerMetadataFor(peerId);
     if (!meta) return null;
     if (meta.status === "refused") {
@@ -392,6 +395,10 @@
       }
       if (reason.includes("paused") || reason.includes("battery")) {
         return { text: "Paused", tone: "warn" };
+      }
+      if (reason.includes("in use")) {
+        // Its last word before it went away says nothing about now.
+        return connected ? { text: "In use by another computer", tone: "warn" } : null;
       }
       return { text: "Refused", tone: "danger" };
     }
@@ -2620,6 +2627,8 @@
         return " · refused";
       case "update_required":
         return " · update required";
+      case "in_use":
+        return " · in use by another computer";
       default:
         return status ? ` · ${status}` : "";
     }
@@ -6423,7 +6432,7 @@
                         <span
                           class="chip"
                           class:sharing={helper.status === "online"}
-                          class:warn={helper.status === "stale" || helper.status === "update_required"}
+                          class:warn={helper.status === "stale" || helper.status === "update_required" || helper.status === "in_use"}
                           class:danger={helper.status === "refused"}
                         >
                           {helper.label} · {formatSliceCount(helper.slices)}{helper.backend == null ? "" : ` · ${helper.backend.toUpperCase()}`}{helperStatusTag(helper.status)}
@@ -6653,7 +6662,7 @@
                   </span>
                   {#if peer}
                     {@const hwChip = peerHardwareChip(peer.peer_id)}
-                    {@const hint = peerStatusHint(peer.peer_id)}
+                    {@const hint = peerStatusHint(peer.peer_id, peer.path != null)}
                     <label class="toggle-row" style="gap: 8px; cursor: pointer; flex: 1;">
                       <input
                         type="checkbox"

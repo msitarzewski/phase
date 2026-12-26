@@ -1722,17 +1722,32 @@ fn verification_state_for_result(
 }
 
 fn public_dispatch_error(error: &RouterError) -> &'static str {
+    use crate::worker_llama::{HELPER_IN_USE_REFUSAL, HELPER_NOT_CONNECTED_REFUSAL};
+    const HELPER_IN_USE: &str =
+        "A helper this model needs is in use by another computer. Try again when it is free.";
+    const HELPER_NOT_CONNECTED: &str =
+        "Remote cluster helper did not attach in time while loading this model. Retry in a moment.";
     match error {
         RouterError::Relay(detail) if detail.contains("not authorized") => {
             "Access is not authorized. Join with a valid network invitation."
         }
-        RouterError::Relay(detail) if detail.contains("trusted-circle RPC") => {
-            "Remote cluster helper did not attach in time while loading this model. Retry in a moment."
+        RouterError::Relay(detail) if detail.contains(HELPER_IN_USE_REFUSAL) => HELPER_IN_USE,
+        // The second wording comes from nodes on LUCID 0.3.9 and older.
+        RouterError::Relay(detail)
+            if detail.contains(HELPER_NOT_CONNECTED_REFUSAL)
+                || detail.contains("trusted-circle RPC") =>
+        {
+            HELPER_NOT_CONNECTED
         }
         RouterError::Relay(_) => "Network model request failed. Check your connection or retry.",
         RouterError::Worker(detail) => {
-            let lower = detail.to_string().to_ascii_lowercase();
-            if lower.contains("rpc")
+            let detail = detail.to_string();
+            let lower = detail.to_ascii_lowercase();
+            if detail.contains(HELPER_IN_USE_REFUSAL) {
+                HELPER_IN_USE
+            } else if detail.contains(HELPER_NOT_CONNECTED_REFUSAL) {
+                HELPER_NOT_CONNECTED
+            } else if lower.contains("rpc")
                 && (lower.contains("allocate") || lower.contains("out of memory"))
             {
                 "Cluster helper GPU ran out of memory while loading this model. Close other GPU workloads on your helper or lower its share budget."
@@ -4748,7 +4763,7 @@ struct SettingsUpdateRequest {
     manual_pause: Option<bool>,
     #[serde(default)]
     auto_pause_on_battery: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present_or_null")]
     thermal_limit_c: Option<Option<f32>>,
     #[serde(default)]
     serve_model_content: Option<bool>,

@@ -883,6 +883,10 @@ fn spawn_command_carries_key_in_env_only_and_hardening_flags() {
     );
     assert!(!joined.contains("--rpc"), "{joined}");
     assert!(
+        !joined.contains("--spec-"),
+        "drafting is only for models split over RPC: {joined}"
+    );
+    assert!(
         !joined.contains("--cache-type"),
         "the KV cache stays f16 unless q8 is requested: {joined}"
     );
@@ -964,6 +968,49 @@ fn spawn_command_adds_rpc_layer_split_only_with_validated_loopback_peers() {
         )
         .is_err());
     }
+}
+
+#[test]
+fn split_chat_models_draft_only_from_their_own_request() {
+    let key = LlamaApiKey::generate().expect("key");
+    let rpc = vec!["127.0.0.1:50052".to_string()];
+    let argv = |embeddings: bool| {
+        let cmd = llama_server_command(
+            test_llama_binary(),
+            Path::new("/models/m.gguf"),
+            18080,
+            &key,
+            i32::MAX,
+            2048,
+            &[],
+            embeddings,
+            &rpc,
+            None,
+            false,
+        )
+        .expect("command builds");
+        command_args(&cmd).join(" ")
+    };
+
+    let chat = argv(false);
+    assert!(
+        chat.contains(
+            "--spec-type ngram-simple --spec-ngram-simple-size-n 24 --spec-ngram-simple-size-m 48"
+        ),
+        "{chat}"
+    );
+    // These keep one n-gram store across requests, which would let one user
+    // detect another user's prompt by timing.
+    for shared in ["ngram-mod", "ngram-cache", "ngram-map", "--spec-default"] {
+        assert!(!chat.contains(shared), "{shared} shares state: {chat}");
+    }
+    assert!(
+        chat.contains("--no-cache-prompt --cache-ram 0 --cache-reuse 0"),
+        "{chat}"
+    );
+
+    let embedding = argv(true);
+    assert!(!embedding.contains("--spec-"), "{embedding}");
 }
 
 #[test]
