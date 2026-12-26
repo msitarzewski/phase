@@ -5,23 +5,23 @@ Install LUCID in under a minute on **macOS (Apple Silicon & Intel)**, **Windows 
 Every GitHub Release ships a unified `SHA256SUMS.txt`, and every installer verifies checksums and platform code signatures before unpacking anything.
 
 > [!NOTE]
-> Download the latest stable release **`v0.3.9`** for pinned **`llama.cpp b13526`** (Mistral 5 Nano + non-breaking `b12977` legacy compatibility across Metal, CUDA, Vulkan, CPU), **Pinned Keep-Warm** (`pinned_cluster_models`), opt-in **Discover for me** local engine & GGUF model auto-discovery, **File → Create Boot Image…** verified **Phase Boot** USB creation against live US/EU mirrors, full **MCP `2026-07-28`** (OAuth 2.1, Resources, Prompts, interactive MRTR Elicitation) + Web Browser auto-launcher, **Intel Mac Consumer-First** builds, one-click verified Starter Text/Vision & LUMEN Image downloads, **Phase B4 isolated ephemeral Public Pool transport**, **Capability Mesh** (WAV/PDF attachments + bridged studios), Chat Context Management (`/compact`, live token gauge, `1K–16K` local reply limits), compact resizable **Activity Monitor** with round-trip time charting, dual-region Stateless Web Chat Gateways (`chat.phasebased.net` & `eu.chat.phasebased.net`), and verified in-app Software Updates.
+> Download the latest stable release **`v0.3.10`** for pinned **`llama.cpp b13526`** (Mistral 5 Nano + non-breaking `b12977` legacy compatibility across Metal, CUDA, Vulkan, CPU), **Pinned Keep-Warm** (`pinned_cluster_models`), opt-in **Discover for me** local engine & GGUF model auto-discovery, **File → Create Boot Image…** verified **Phase Boot** USB creation against live US/EU mirrors, full **MCP `2026-07-28`** (OAuth 2.1, Resources, Prompts, interactive MRTR Elicitation) + Web Browser auto-launcher, **Intel Mac Consumer-First** builds, one-click verified Starter Text/Vision & LUMEN Image downloads, **Phase B4 isolated ephemeral Public Pool transport**, **Capability Mesh** (WAV/PDF attachments + bridged studios), Chat Context Management (`/compact`, live token gauge, `1K–16K` local reply limits), compact resizable **Activity Monitor** with round-trip time charting, dual-region Stateless Web Chat Gateways (`chat.phasebased.net` & `eu.chat.phasebased.net`), and verified in-app Software Updates.
 
-## Cross-platform day-one matrix (`v0.3.9`)
+## Cross-platform day-one matrix (`v0.3.10`)
 
 | Platform | Desktop Installer | Standalone CLI | Pinned `llama.cpp b13526` Backends | Verification |
 |---|---|---|---|---|
-| **macOS Apple Silicon** (macOS 14+) | `LUCID_0.3.9_aarch64.dmg` | `scripts/install-lucid.sh` | Metal + optional Apple Silicon MLX | SHA-256 + Developer ID + Apple Notarization (`spctl`) |
-| **macOS Intel (`x86_64`)** (macOS 14+) | `LUCID_0.3.9_x64.dmg` | `scripts/install-lucid.sh` | Consumer-First (Chat, Trusted Circle, Public Pool) | SHA-256 + Developer ID + Apple Notarization (`spctl`) |
-| **Windows (`x86_64`)** | `LUCID-0.3.9-x86_64-pc-windows-msvc-setup.exe` (zero UAC) | `scripts/install-lucid.ps1` | CUDA 12 / Vulkan / CPU + managed portable Node.js `v24.23.0` LTS | SHA-256 + Authenticode + RFC 3161 + publisher pin |
-| **Linux (`x86_64`)** | `LUCID_0.3.9_amd64.deb` | `scripts/install-lucid.sh` (baseline `x86-64` tarball) | CUDA 12.8 / Vulkan / CPU | SHA-256 (`SHA256SUMS.txt`) |
-| **Linux (`aarch64`)** | `LUCID_0.3.9_arm64.deb` | `scripts/install-lucid.sh` (`aarch64` tarball) | CPU / Vulkan | SHA-256 (`SHA256SUMS.txt`) |
+| **macOS Apple Silicon** (macOS 14+) | `LUCID_0.3.10_aarch64.dmg` | `scripts/install-lucid.sh` | Metal + optional Apple Silicon MLX | SHA-256 + Developer ID + Apple Notarization (`spctl`) |
+| **macOS Intel (`x86_64`)** (macOS 14+) | `LUCID_0.3.10_x64.dmg` | `scripts/install-lucid.sh` | Consumer-First (Chat, Trusted Circle, Public Pool) | SHA-256 + Developer ID + Apple Notarization (`spctl`) |
+| **Windows (`x86_64`)** | `LUCID-0.3.10-x86_64-pc-windows-msvc-setup.exe` (zero UAC) | `scripts/install-lucid.ps1` | CUDA 12 / Vulkan / CPU + managed portable Node.js `v24.23.0` LTS | SHA-256 + Authenticode + RFC 3161 + publisher pin |
+| **Linux (`x86_64`)** | `LUCID_0.3.10_amd64.deb` (Debian 12, Ubuntu 22.04, or newer) | `scripts/install-lucid.sh` (baseline `x86-64` tarball) | CUDA 12.8 / Vulkan / CPU | SHA-256 (`SHA256SUMS.txt`) |
+| **Linux (`aarch64`)** | `LUCID_0.3.10_arm64.deb` (Debian 12, Ubuntu 22.04, or newer) | `scripts/install-lucid.sh` (`aarch64` tarball) | CPU / Vulkan | SHA-256 (`SHA256SUMS.txt`) |
 
 ## macOS (Apple Silicon & Intel, macOS 14+)
 
 ### Desktop app (recommended)
 
-1. Open [GitHub Releases](https://github.com/msitarzewski/phase/releases/tag/v0.3.9) and download `LUCID_0.3.9_aarch64.dmg` (M1–M5 Apple Silicon) or `LUCID_0.3.9_x64.dmg` (Intel Consumer-First) from **`v0.3.9`**.
+1. Open [GitHub Releases](https://github.com/msitarzewski/phase/releases/tag/v0.3.10) and download `LUCID_0.3.10_aarch64.dmg` (M1–M5 Apple Silicon) or `LUCID_0.3.10_x64.dmg` (Intel Consumer-First) from **`v0.3.10`**.
 2. Open the disk image and drag **LUCID** into **Applications**.
 3. Open **LUCID** from Applications. Release builds are signed with Apple Developer ID and Apple-notarized, so they open cleanly with Gatekeeper.
 
@@ -45,7 +45,7 @@ curl -fsSL https://raw.githubusercontent.com/msitarzewski/phase/main/scripts/ins
 
 ### Desktop app (recommended — zero UAC prompt, CUDA & Vulkan ready)
 
-1. Open [GitHub Releases](https://github.com/msitarzewski/phase/releases/tag/v0.3.9) and download the signed `LUCID-0.3.9-x86_64-pc-windows-msvc-setup.exe` from **`v0.3.9`**.
+1. Open [GitHub Releases](https://github.com/msitarzewski/phase/releases/tag/v0.3.10) and download the signed `LUCID-0.3.10-x86_64-pc-windows-msvc-setup.exe` from **`v0.3.10`**.
 2. Run the setup wizard—it installs per user with **no administrator / UAC prompt**, downloads the Microsoft WebView2 bootstrapper only if needed, and registers `lucid://` links and `.lucidinvite` files automatically.
 3. Open **LUCID** from the Start menu. The bundled `lucidd.exe` runs silently in the background with no console window and supports pinned `llama.cpp b13526` **CUDA** (NVIDIA) and **Vulkan** (AMD / Intel / cross-vendor) GPU acceleration.
 4. Optional: inside **Tools & Skills Hub**, click **Install Node.js LTS** to fetch a private, SHA-256-verified portable **Node.js `v24.23.0` LTS** runtime so `npx`-based MCP tools (including the **Web Browser auto-launcher**, which auto-detects Microsoft Edge when Chrome is not installed) work immediately with no system Node.js install.
