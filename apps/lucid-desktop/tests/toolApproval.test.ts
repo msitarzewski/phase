@@ -17,6 +17,7 @@ import {
   extractLeakedReActToolCall,
   canonicalToolArgsJson,
   formatToolArguments,
+  fitRequest,
   isNeverAlwaysAllowTool,
   maskRedactedSecrets,
   planToolSearch,
@@ -25,6 +26,7 @@ import {
   toolArgsPreview,
   type ActiveToolSpec,
 } from "../src/lib/chatClient.ts";
+import { applyCalibration, contextBudget, estimateRequestTokens, toolRoom } from "../src/lib/contextManager.ts";
 
 // Hidden characters are built from code points so none sits raw in this file.
 const ch = (codePoint: number) => String.fromCodePoint(codePoint);
@@ -142,6 +144,8 @@ describe("isNeverAlwaysAllowTool", () => {
       "mcp__browser__open_url",
       "Navigate-Page",
       "mcp__web__navigate_back",
+      // `page.goto`, whose cleaned name carries a tag.
+      "mcp__web__1a2b3c4d__page_goto",
     ]) {
       assert.equal(isNeverAlwaysAllowTool(name), true, name);
     }
@@ -341,6 +345,65 @@ describe("tool search", () => {
     assert.match(small.answer, /Nothing has run yet/);
     const big = answerToolSearch(call(TOOL_SEARCH_NAME, { names: ["mcp__big__t3", "nope", 7] }), deferred, offered, search)!;
     assert.deepEqual(big.load, ["mcp__big__t3"]);
+  });
+
+  test("a whole small server never crowds out the chat", () => {
+    // 12 tools with long descriptions, in the default 8K window.
+    const { deferred, search } = planToolSearch(server("wide", 12, "d".repeat(3500)));
+    const budgetTokens = contextBudget(8192, 4096);
+    const wire = [{ role: "user" as const, content: "hi" }];
+    const tokens = (tools: unknown[], messages = wire) => applyCalibration(estimateRequestTokens(messages, tools), 1);
+    const ask = (name: string, from: unknown[], messages = wire) =>
+      answerToolSearch(call(TOOL_SEARCH_NAME, { names: [name] }), deferred, new Set(from.map(nameOf)), from, toolRoom(messages, { budgetTokens }))!;
+    assert.ok(tokens([...deferred.values()].map((t) => t.definition)) > budgetTokens, "all of them would not fit");
+
+    // The tool asked for comes first, then only as many others as leave half the room free.
+    const first = ask("mcp__wide__t5", search);
+    assert.equal(first.load.at(-1), "mcp__wide__t5");
+    assert.ok(first.load.length > 1 && first.load.length < 12);
+    assert.ok(tokens(first.definitions) <= budgetTokens / 2 + tokens([]));
+    assert.deepEqual(first.definitions.slice(1).map(nameOf), first.load, "only what fitted is remembered");
+
+    // Another search keeps the new tool and drops the oldest instead of growing.
+    const second = ask("mcp__wide__t0", first.definitions);
+    assert.equal(nameOf(second.definitions.at(-1)), "mcp__wide__t0");
+    assert.ok(tokens(second.definitions) <= budgetTokens / 2 + tokens([]));
+
+    // Asking again for a loaded tool never lets the rest of its server push it out.
+    const big = planToolSearch([...server("mix", 6, "d".repeat(3500)), ...server("mix", 7, "d".repeat(18000)).slice(6)]);
+    const loadedBig = withLoadedTools(big.search, ["mcp__mix__t6"], big.deferred);
+    const again = answerToolSearch(
+      call(TOOL_SEARCH_NAME, { names: ["mcp__mix__t6"] }), big.deferred, new Set(loadedBig.map(nameOf)), loadedBig, toolRoom(wire, { budgetTokens }),
+    )!;
+    assert.ok(again.load.includes("mcp__mix__t6"), again.answer);
+
+    // A nearly full chat still gets the one tool it asked for, but no others.
+    const long = [{ role: "user" as const, content: "x ".repeat(6000) }, { role: "assistant" as const, content: "ok" }, ...wire];
+    const full = ask("mcp__wide__t2", search, long);
+    assert.deepEqual(full.load, ["mcp__wide__t2"]);
+    assert.ok(fitRequest(long, full.definitions, deferred, { budgetTokens }).fit.fits);
+
+    // With no room even for that one, nothing is loaded and the model is told why.
+    const huge = [{ role: "user" as const, content: "x ".repeat(11000) }];
+    const none = ask("mcp__wide__t2", search, huge);
+    assert.deepEqual(none.load, []);
+    assert.deepEqual(none.definitions, search);
+    assert.match(none.answer, /^Not loaded, because the context window has no room left for them: mcp__wide__t2\./);
+  });
+
+  test("loaded tools leave a request before the request is given up", () => {
+    const { deferred, search } = planToolSearch(server("wide", 12, "d".repeat(3500)));
+    const loaded = withLoadedTools(search, ["mcp__wide__t0", "mcp__wide__t1", "mcp__wide__t2"], deferred);
+    const budgetTokens = contextBudget(8192, 4096);
+    const roomy = fitRequest([{ role: "user", content: "hi" }], loaded, deferred, { budgetTokens });
+    assert.equal(roomy.tools, loaded);
+    const tight = fitRequest([{ role: "user", content: "x ".repeat(6500) }], loaded, deferred, { budgetTokens });
+    assert.ok(tight.fit.fits);
+    assert.equal(nameOf(tight.tools[0]), TOOL_SEARCH_NAME);
+    assert.ok(tight.tools.length < loaded.length);
+    // The newest stay longest.
+    assert.deepEqual(tight.tools.slice(1).map(nameOf), loaded.slice(loaded.length - tight.tools.length + 1).map(nameOf));
+    assert.ok(!fitRequest([{ role: "user", content: "x ".repeat(20000) }], loaded, deferred, { budgetTokens }).fit.fits);
   });
 
   test("unknown or missing names load nothing and list what exists", () => {

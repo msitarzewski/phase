@@ -3,6 +3,7 @@ import type { UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import type { TrustLabel } from "./api";
 import { artifactKind, bytesMatchMime, isBase64 } from "./capabilityArtifacts.ts";
+import { fitWireToBudget, toolRoom, type FitOptions, type FitResult } from "./contextManager.ts";
 import type {
   McpContextCatalog,
   McpPromptGetResult,
@@ -388,6 +389,24 @@ export function isPublicPoolChat(
     if (ev?.route === "public-pool") return true;
   }
   return false;
+}
+
+/** What a turn was built for: its prompt, tools and history fit nothing else. */
+export interface TurnScope {
+  model: string;
+  publicPool: boolean;
+}
+
+/**
+ * Why a turn built for `scope` must not send again, or null. The list of
+ * models refreshes while a turn waits, for an approval or a summary, and can
+ * then name a Public Pool model where a private one was.
+ */
+export function turnScopeProblem(scope: TurnScope, now: TurnScope): string | null {
+  if (scope.publicPool === now.publicPool && scope.model === now.model) return null;
+  return !scope.publicPool && now.publicPool
+    ? `Stopped before sending anything more: this chat was private, and ${now.model || "its model"} now runs on the Public Pool. Choose a model and send again.`
+    : "Stopped before sending anything more: the model for this chat changed. Check the selected model and send again.";
 }
 
 /** How far a reply left this device: higher is more exposed. */
@@ -2657,15 +2676,20 @@ export function toolDefinitionName(definition: unknown): string | null {
   return isRecord(fn) && typeof fn.name === "string" ? fn.name : null;
 }
 
+/** Whether a request with these definitions, `name` just added, has room for them. */
+export type ToolsFit = (definitions: readonly unknown[], name: string) => boolean;
+
 /**
  * Adds the loaded tools after the ones that are always sent, in the order they
  * were loaded, so loading only ever appends. When the request would get too
- * big for lucidd, the tools loaded first make room for the newest.
+ * big for lucidd or the context window (`roomFor`), the last names in `load`
+ * go in first, and the tools loaded earliest make room for the newest.
  */
 export function withLoadedTools(
   definitions: readonly unknown[],
   load: Iterable<string>,
   deferred: ToolSearchPlan["deferred"],
+  roomFor: ToolsFit = () => true,
 ): unknown[] {
   const fixed: unknown[] = [];
   const names = new Set<string>();
@@ -2674,7 +2698,8 @@ export function withLoadedTools(
     if (name !== null && deferred.has(name)) names.add(name);
     else fixed.push(definition);
   }
-  for (const name of load) if (deferred.has(name)) names.add(name);
+  const wanted = [...load].filter((name) => deferred.has(name));
+  for (const name of wanted) names.add(name);
   let count = 0;
   let bytes = 0;
   const fits = (definition: unknown) => {
@@ -2685,8 +2710,28 @@ export function withLoadedTools(
     return true;
   };
   const always = fixed.filter(fits);
-  const loaded = [...names].reverse().map((name) => deferred.get(name)!.definition).filter(fits);
-  return [...always, ...loaded.reverse()];
+  const kept = new Set<string>();
+  const withKept = (extra?: string) => [
+    ...always,
+    ...[...names].filter((name) => kept.has(name) || name === extra).map((name) => deferred.get(name)!.definition),
+  ];
+  for (const name of new Set([...wanted.reverse(), ...[...names].reverse()])) {
+    if (roomFor(withKept(name), name) && fits(deferred.get(name)!.definition)) kept.add(name);
+  }
+  return withKept();
+}
+
+/** `fitWireToBudget`, but loaded tools leave the request before it is given up. */
+export function fitRequest(
+  wire: readonly ChatRequestMessage[],
+  tools: unknown[],
+  deferred: ToolSearchPlan["deferred"],
+  options: FitOptions,
+): { fit: FitResult; tools: unknown[] } {
+  const fit = fitWireToBudget(wire, { ...options, tools });
+  if (fit.fits || deferred.size === 0) return { fit, tools };
+  const kept = withLoadedTools(tools, [], deferred, toolRoom(wire, options).fits);
+  return { fit: fitWireToBudget(wire, { ...options, tools: kept }), tools: kept };
 }
 
 export interface ToolSearchResult {
@@ -2702,13 +2747,15 @@ export interface ToolSearchResult {
  * Answers a `tool_search` call, or a call to a tool that is listed but was not
  * offered yet (written out as JSON text: lucidd itself refuses a real call to a
  * tool the request did not declare). Returns `null` for every other call.
- * Nothing runs here.
+ * Nothing runs here. The tools asked for only have to fit (`fits`); the rest of
+ * their server, and tools loaded before, stay while there is room to spare.
  */
 export function answerToolSearch(
   call: ChatToolCall,
   deferred: ToolSearchPlan["deferred"],
   offered: ReadonlySet<string>,
   definitions: readonly unknown[],
+  room: { fits: ToolsFit; spare: ToolsFit } = { fits: () => true, spare: () => true },
 ): ToolSearchResult | null {
   const { name, arguments: args } = call.function;
   let wanted: unknown[];
@@ -2731,14 +2778,20 @@ export function answerToolSearch(
   }
   // The tools asked for go last, so they stay when not everything fits.
   const wantedNames = [...[...related].filter((each) => !asked.has(each)), ...asked];
-  const next = withLoadedTools(definitions, wantedNames, deferred);
+  const next = withLoadedTools(definitions, wantedNames, deferred, (tools, each) =>
+    (asked.has(each) ? room.fits : room.spare)(tools, each),
+  );
   const sent = new Set(next.map(toolDefinitionName));
   const load = wantedNames.filter((each) => sent.has(each));
+  const tooLarge = [...asked].filter((each) => !sent.has(each));
+  const answer = [
+    load.length > 0 ? `Loaded: ${load.join(", ")}. Nothing has run yet: call them now by name.` : "",
+    tooLarge.length > 0
+      ? `Not loaded, because the context window has no room left for them: ${tooLarge.join(", ")}. Answer without them and tell the user.`
+      : "",
+  ].filter(Boolean);
   return {
-    answer:
-      load.length > 0
-        ? `Loaded: ${load.join(", ")}. Nothing has run yet: call them now by name.`
-        : `No such tool. Listed tools: ${[...deferred.keys()].join(", ")}`,
+    answer: answer.join(" ") || `No such tool. Listed tools: ${[...deferred.keys()].join(", ")}`,
     load,
     definitions: next,
   };

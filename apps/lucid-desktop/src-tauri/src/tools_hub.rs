@@ -557,7 +557,12 @@ fn slugify_name(input: &str) -> String {
     }
 }
 
+/// The name the model calls an MCP tool by. A tool name that does not survive
+/// intact gets a tag of its own, or `list.files` and `list_files` would share
+/// one name and the approval could show one tool while the other runs. The tag
+/// is a segment before the name, where the "never always" checks still match.
 fn mcp_tool_wire_name(server: &McpServerConfig, tool_name: &str) -> String {
+    const MAX_CHARS: usize = 64;
     let server_slug = slugify_name(&server.name);
     let clean_tool: String = tool_name
         .chars()
@@ -568,9 +573,14 @@ fn mcp_tool_wire_name(server: &McpServerConfig, tool_name: &str) -> String {
                 '_'
             }
         })
-        .take(64)
+        .take(MAX_CHARS)
         .collect();
-    format!("mcp__{server_slug}__{clean_tool}")
+    if clean_tool == tool_name {
+        return format!("mcp__{server_slug}__{clean_tool}");
+    }
+    let tag = &hex::encode(Sha256::digest(tool_name.as_bytes()))[..8];
+    let clean_tool: String = clean_tool.chars().take(MAX_CHARS - 10).collect();
+    format!("mcp__{server_slug}__{tag}__{clean_tool}")
 }
 
 fn tool_output_char_budget(ctx_size: u32) -> usize {
@@ -784,6 +794,10 @@ fn build_active_tool_specs(state: &ToolsHubState, tor_active: bool) -> Vec<Activ
                     continue;
                 }
                 let wire_name = mcp_tool_wire_name(server, &tool.name);
+                // `execute_chat_tool` runs the first match, so only offer that one.
+                if tools.iter().any(|spec| spec.name == wire_name) {
+                    continue;
+                }
                 let schema = if tool.input_schema.is_object() {
                     tool.input_schema.clone()
                 } else {
@@ -8079,6 +8093,62 @@ mod tests {
             extract_react_tool_call(r#"{"name":"calculate","arguments":{}}"#, &HashSet::new()),
             None
         );
+    }
+
+    #[test]
+    fn every_offered_mcp_tool_name_means_one_tool() {
+        let mut server = test_server("files", "Files", McpTransport::Stdio);
+        let long = "a".repeat(80);
+        let longer = format!("{long}b");
+        let names = ["list.files", "list_files", "list files", &long, &longer];
+        server.discovered_tools = names.iter().map(|name| discovered(name, true)).collect();
+        // An unchanged name stays as it was, so saved approvals keep working.
+        assert_eq!(
+            mcp_tool_wire_name(&server, "list_files"),
+            "mcp__files__list_files"
+        );
+        // The others keep the same name whatever else the server offers.
+        assert!(mcp_tool_wire_name(&server, "list.files").ends_with("__list_files"));
+        let prefix = mcp_wire_prefix(&server);
+        let mut state = ToolsHubState {
+            mcp_servers: vec![server],
+            ..Default::default()
+        };
+        let mcp_specs = |state: &ToolsHubState| {
+            build_active_tool_specs(state, false)
+                .into_iter()
+                .filter(|spec| spec.name.starts_with("mcp__"))
+                .collect::<Vec<_>>()
+        };
+        let specs = mcp_specs(&state);
+        let unique: std::collections::HashSet<_> = specs.iter().map(|s| s.name.clone()).collect();
+        assert_eq!((specs.len(), unique.len()), (names.len(), names.len()));
+        for (spec, name) in specs.iter().zip(names) {
+            assert_eq!(spec.display_name, format!("{name} (Files)"));
+            // What runs is the tool the definition and the approval showed.
+            let runs = state.mcp_servers[0]
+                .discovered_tools
+                .iter()
+                .find(|tool| mcp_tool_wire_name(&state.mcp_servers[0], &tool.name) == spec.name);
+            assert_eq!(runs.map(|tool| tool.name.as_str()), Some(name));
+            assert!(spec.name.starts_with(&prefix) && sanitize_tool_name(&spec.name).is_some());
+        }
+
+        // Servers saved before their names had to differ: the first one is
+        // offered, which is also the one that runs.
+        let mut twin = state.mcp_servers[0].clone();
+        twin.id = "twin".to_string();
+        twin.name = "files".to_string();
+        state.mcp_servers.push(twin);
+        let specs = mcp_specs(&state);
+        assert_eq!(specs.len(), names.len());
+        assert!(specs.iter().all(|spec| spec.source == "MCP · Files"));
+
+        // A tag never hides a browser tool from the "never always" rule.
+        for name in ["page.goto", "page.evaluate", "open.url", "tab/new"] {
+            let wire = mcp_tool_wire_name(&state.mcp_servers[0], name);
+            assert!(is_never_always_allow_tool(&wire), "{wire}");
+        }
     }
 
     #[test]
