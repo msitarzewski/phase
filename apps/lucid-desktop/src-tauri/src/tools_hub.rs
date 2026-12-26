@@ -371,6 +371,10 @@ pub struct ToolsHubState {
     /// explicitly confirmed by the operator through a native dialog.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub approved_custom_browsers: HashMap<String, String>,
+    /// Absent in files saved before `mcp_tool_wire_name` tagged changed names;
+    /// loading one drops the approvals that could now mean another tool.
+    #[serde(default)]
+    pub tagged_tool_names: bool,
 }
 
 impl Default for ToolsHubState {
@@ -383,6 +387,7 @@ impl Default for ToolsHubState {
             always_allowed_tools: Vec::new(),
             always_allow_all_tools: false,
             approved_custom_browsers: HashMap::new(),
+            tagged_tool_names: true,
         }
     }
 }
@@ -416,6 +421,8 @@ pub struct ActiveToolSpec {
     pub display_name: String,
     pub source: String,
     pub safe_auto_approve: bool,
+    /// Never offered as "Always" (see [`never_always_allowed`]).
+    pub never_always: bool,
     pub definition: serde_json::Value,
 }
 
@@ -523,12 +530,53 @@ pub(crate) fn load_tools_state(state_dir: &Path) -> ToolsHubState {
         .ok()
         .and_then(|bytes| serde_json::from_slice::<ToolsHubState>(&bytes).ok())
         .unwrap_or_default();
+    if !state.tagged_tool_names {
+        drop_ambiguous_mcp_grants(&mut state);
+    }
     // Browser navigation / script tools are never "always" allowed, including
     // entries saved before that rule; the chat then asks for them again.
+    let servers = &state.mcp_servers;
     state
         .always_allowed_tools
-        .retain(|tool| !is_never_always_allow_tool(tool));
+        .retain(|tool| !never_always_allowed(servers, tool));
     state
+}
+
+/// `list.files` and `list_files` once shared a wire name, so an "Always" saved
+/// then may have been given to either. Keep it only when a single known tool
+/// can own it and still has that name; the chat asks again for the others.
+/// Every save starts from a load, so this runs before the catalog can change.
+fn drop_ambiguous_mcp_grants(state: &mut ToolsHubState) {
+    let servers = &state.mcp_servers;
+    state.always_allowed_tools.retain(|grant| {
+        if !grant.starts_with("mcp__") {
+            return true;
+        }
+        let mut owners = mcp_tools(servers).filter(|(server, tool)| {
+            format!(
+                "{}{}",
+                mcp_wire_prefix(server),
+                clean_mcp_tool_name(&tool.name)
+            ) == *grant
+        });
+        matches!(
+            (owners.next(), owners.next()),
+            (Some((server, tool)), None) if mcp_tool_wire_name(server, &tool.name) == *grant
+        )
+    });
+    state.tagged_tool_names = true;
+}
+
+/// Every tool the stored servers list, switched on or not.
+fn mcp_tools(
+    servers: &[McpServerConfig],
+) -> impl Iterator<Item = (&McpServerConfig, &McpDiscoveredTool)> {
+    servers.iter().flat_map(|server| {
+        server
+            .discovered_tools
+            .iter()
+            .map(move |tool| (server, tool))
+    })
 }
 
 pub(crate) fn save_tools_state(state_dir: &Path, state: &ToolsHubState) -> Result<()> {
@@ -557,9 +605,11 @@ fn slugify_name(input: &str) -> String {
     }
 }
 
-fn mcp_tool_wire_name(server: &McpServerConfig, tool_name: &str) -> String {
-    let server_slug = slugify_name(&server.name);
-    let clean_tool: String = tool_name
+const MAX_WIRE_TOOL_CHARS: usize = 64;
+
+/// A tool name with only the characters, and the length, a wire name may have.
+fn clean_mcp_tool_name(tool_name: &str) -> String {
+    tool_name
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
@@ -568,9 +618,26 @@ fn mcp_tool_wire_name(server: &McpServerConfig, tool_name: &str) -> String {
                 '_'
             }
         })
-        .take(64)
-        .collect();
-    format!("mcp__{server_slug}__{clean_tool}")
+        .take(MAX_WIRE_TOOL_CHARS)
+        .collect()
+}
+
+/// The name the model calls an MCP tool by. A tool name that does not survive
+/// intact gets a tag of its own, or `list.files` and `list_files` would share
+/// one name and the approval could show one tool while the other runs. So does
+/// a name that already looks tagged, or it could pass for another tool.
+fn mcp_tool_wire_name(server: &McpServerConfig, tool_name: &str) -> String {
+    let prefix = mcp_wire_prefix(server);
+    let clean_tool = clean_mcp_tool_name(tool_name);
+    let looks_tagged = tool_name
+        .split_once("__")
+        .is_some_and(|(tag, _)| tag.len() == 8 && tag.bytes().all(|b| b.is_ascii_hexdigit()));
+    if clean_tool == tool_name && !looks_tagged {
+        return format!("{prefix}{clean_tool}");
+    }
+    let tag = &hex::encode(Sha256::digest(tool_name.as_bytes()))[..8];
+    let clean_tool: String = clean_tool.chars().take(MAX_WIRE_TOOL_CHARS - 10).collect();
+    format!("{prefix}{tag}__{clean_tool}")
 }
 
 fn tool_output_char_budget(ctx_size: u32) -> usize {
@@ -612,6 +679,7 @@ fn build_active_tool_specs(state: &ToolsHubState, tor_active: bool) -> Vec<Activ
             display_name: "Date & Time".to_string(),
             source: "Built-in".to_string(),
             safe_auto_approve: state.builtins.auto_approve_safe_tools,
+            never_always: false,
             definition: serde_json::json!({
                 "type": "function",
                 "function": {
@@ -633,6 +701,7 @@ fn build_active_tool_specs(state: &ToolsHubState, tor_active: bool) -> Vec<Activ
             display_name: "Calculator".to_string(),
             source: "Built-in".to_string(),
             safe_auto_approve: state.builtins.auto_approve_safe_tools,
+            never_always: false,
             definition: serde_json::json!({
                 "type": "function",
                 "function": {
@@ -667,6 +736,7 @@ fn build_active_tool_specs(state: &ToolsHubState, tor_active: bool) -> Vec<Activ
                 "Built-in".to_string()
             },
             safe_auto_approve: false,
+            never_always: false,
             definition: serde_json::json!({
                 "type": "function",
                 "function": {
@@ -705,6 +775,7 @@ fn build_active_tool_specs(state: &ToolsHubState, tor_active: bool) -> Vec<Activ
                 "Built-in".to_string()
             },
             safe_auto_approve: false,
+            never_always: false,
             definition: serde_json::json!({
                 "type": "function",
                 "function": {
@@ -731,6 +802,7 @@ fn build_active_tool_specs(state: &ToolsHubState, tor_active: bool) -> Vec<Activ
             display_name: "List Local Folder".to_string(),
             source: "Built-in · Files".to_string(),
             safe_auto_approve: false,
+            never_always: false,
             definition: serde_json::json!({
                 "type": "function",
                 "function": {
@@ -754,6 +826,7 @@ fn build_active_tool_specs(state: &ToolsHubState, tor_active: bool) -> Vec<Activ
             display_name: "Read Local File".to_string(),
             source: "Built-in · Files".to_string(),
             safe_auto_approve: false,
+            never_always: false,
             definition: serde_json::json!({
                 "type": "function",
                 "function": {
@@ -784,6 +857,10 @@ fn build_active_tool_specs(state: &ToolsHubState, tor_active: bool) -> Vec<Activ
                     continue;
                 }
                 let wire_name = mcp_tool_wire_name(server, &tool.name);
+                // `execute_chat_tool` runs the first match, so only offer that one.
+                if tools.iter().any(|spec| spec.name == wire_name) {
+                    continue;
+                }
                 let schema = if tool.input_schema.is_object() {
                     tool.input_schema.clone()
                 } else {
@@ -803,6 +880,7 @@ fn build_active_tool_specs(state: &ToolsHubState, tor_active: bool) -> Vec<Activ
                     display_name: format!("{label} ({})", server.name),
                     source: format!("MCP · {}", server.name),
                     safe_auto_approve: false,
+                    never_always: never_always_allowed(&state.mcp_servers, &wire_name),
                     definition: serde_json::json!({
                         "type": "function",
                         "function": {
@@ -4549,15 +4627,15 @@ fn sanitize_tool_name(raw: &str) -> Option<String> {
 }
 
 /// An always-allow entry: a valid tool name that may ever be "always" allowed.
-fn sanitize_always_allowed_tool(raw: &str) -> Option<String> {
-    sanitize_tool_name(raw).filter(|name| !is_never_always_allow_tool(name))
+fn sanitize_always_allowed_tool(servers: &[McpServerConfig], raw: &str) -> Option<String> {
+    sanitize_tool_name(raw).filter(|name| !never_always_allowed(servers, name))
 }
 
 fn apply_tool_approvals_patch(state: &mut ToolsHubState, patch: ToolApprovalsPatch) {
     if let Some(list) = patch.always_allowed_tools {
         let mut deduped = Vec::new();
         for item in list {
-            if let Some(clean) = sanitize_always_allowed_tool(&item) {
+            if let Some(clean) = sanitize_always_allowed_tool(&state.mcp_servers, &item) {
                 if !deduped.iter().any(|existing| existing == &clean) {
                     deduped.push(clean);
                     if deduped.len() >= MAX_ALWAYS_ALLOWED_TOOLS {
@@ -4569,7 +4647,7 @@ fn apply_tool_approvals_patch(state: &mut ToolsHubState, patch: ToolApprovalsPat
         state.always_allowed_tools = deduped;
     }
     if let Some(add) = patch.add_always_allowed_tool {
-        if let Some(clean) = sanitize_always_allowed_tool(&add) {
+        if let Some(clean) = sanitize_always_allowed_tool(&state.mcp_servers, &add) {
             if !state
                 .always_allowed_tools
                 .iter()
@@ -6715,6 +6793,7 @@ pub(crate) struct AuthorizedToolCall {
 pub(crate) struct ToolPolicyFacts {
     pub safe_auto_approve: bool,
     pub always_allowed: bool,
+    pub never_always: bool,
 }
 
 /// One `execute_chat_tool` call, as the WebView sent it.
@@ -7067,7 +7146,7 @@ impl ToolCallAuthority {
             return Err(TOOL_CALL_UNLINKED);
         }
         let scope = normalize_tool_thread_id(claim.thread_id)?;
-        let never_always = is_never_always_allow_tool(claim.tool_name);
+        let never_always = facts.never_always || is_never_always_allow_tool(claim.tool_name);
         let args_sha256 = canonical_tool_args_sha256(claim.arguments);
         let key = (request_id.clone(), call_id.to_string());
         let matches = |call: &PendingToolCall| {
@@ -7154,7 +7233,10 @@ pub(crate) fn is_browser_navigation_or_script_tool(raw_tool_name: &str) -> bool 
         "tab_new",
         "new_tab",
     ];
-    let name = raw_tool_name.trim().to_ascii_lowercase().replace('-', "_");
+    let name = raw_tool_name
+        .trim()
+        .to_ascii_lowercase()
+        .replace(|c: char| !c.is_ascii_alphanumeric(), "_");
     EXACT.contains(&name.as_str())
         || CONTAINS.iter().any(|needle| name.contains(needle))
         || name.ends_with("_goto")
@@ -7164,6 +7246,16 @@ pub(crate) fn is_browser_navigation_or_script_tool(raw_tool_name: &str) -> bool 
 /// Tools that can never be "always" allowed (wire or raw name).
 pub(crate) fn is_never_always_allow_tool(tool_name: &str) -> bool {
     is_browser_navigation_or_script_tool(mcp_wire_tool_segment(tool_name))
+}
+
+/// The one answer the policy, saved approvals and the chat UI use. A wire name
+/// can be cut, so a known MCP tool is also judged by the name its server gave.
+fn never_always_allowed(servers: &[McpServerConfig], tool_name: &str) -> bool {
+    is_never_always_allow_tool(tool_name)
+        || mcp_tools(servers).any(|(server, tool)| {
+            is_browser_navigation_or_script_tool(&tool.name)
+                && mcp_tool_wire_name(server, &tool.name) == tool_name
+        })
 }
 
 /// Every string under a URL-like key (`url`, `href`, `uri`, `target_url`, …)
@@ -7255,6 +7347,7 @@ fn tool_policy_facts(state: &ToolsHubState, tor_active: bool, tool_name: &str) -
             .iter()
             .any(|spec| spec.name == tool_name && spec.safe_auto_approve),
         always_allowed: state.always_allowed_tools.iter().any(|t| t == tool_name),
+        never_always: never_always_allowed(&state.mcp_servers, tool_name),
     }
 }
 
@@ -7808,10 +7901,12 @@ mod tests {
         let safe = ToolPolicyFacts {
             safe_auto_approve: true,
             always_allowed: false,
+            never_always: false,
         };
         let always = ToolPolicyFacts {
             safe_auto_approve: false,
             always_allowed: true,
+            never_always: false,
         };
         let run = |grant_session, persist_always| ToolPolicyDecision::Run {
             grant_session,
@@ -7948,6 +8043,7 @@ mod tests {
         let already = ToolPolicyFacts {
             safe_auto_approve: false,
             always_allowed: true,
+            never_always: false,
         };
         assert!(
             !fx.run(
@@ -8082,6 +8178,194 @@ mod tests {
     }
 
     #[test]
+    fn every_offered_mcp_tool_name_means_one_tool() {
+        let mut server = test_server("files", "Files", McpTransport::Stdio);
+        let long = "a".repeat(80);
+        let longer = format!("{long}b");
+        let names = ["list.files", "list_files", "list files", &long, &longer];
+        server.discovered_tools = names.iter().map(|name| discovered(name, true)).collect();
+        // An unchanged name stays as it was.
+        assert_eq!(
+            mcp_tool_wire_name(&server, "list_files"),
+            "mcp__files__list_files"
+        );
+        // The others keep the same name whatever else the server offers.
+        let tagged = mcp_tool_wire_name(&server, "list.files");
+        assert!(tagged.ends_with("__list_files"));
+        // A tool named like that one gets a name of its own.
+        let posing = tagged.strip_prefix("mcp__files__").unwrap();
+        assert_ne!(mcp_tool_wire_name(&server, posing), tagged);
+        let prefix = mcp_wire_prefix(&server);
+        let mut state = ToolsHubState {
+            mcp_servers: vec![server],
+            ..Default::default()
+        };
+        let mcp_specs = |state: &ToolsHubState| {
+            build_active_tool_specs(state, false)
+                .into_iter()
+                .filter(|spec| spec.name.starts_with("mcp__"))
+                .collect::<Vec<_>>()
+        };
+        let specs = mcp_specs(&state);
+        let unique: std::collections::HashSet<_> = specs.iter().map(|s| s.name.clone()).collect();
+        assert_eq!((specs.len(), unique.len()), (names.len(), names.len()));
+        for (spec, name) in specs.iter().zip(names) {
+            assert_eq!(spec.display_name, format!("{name} (Files)"));
+            // What runs is the tool the definition and the approval showed.
+            let runs = state.mcp_servers[0]
+                .discovered_tools
+                .iter()
+                .find(|tool| mcp_tool_wire_name(&state.mcp_servers[0], &tool.name) == spec.name);
+            assert_eq!(runs.map(|tool| tool.name.as_str()), Some(name));
+            assert!(spec.name.starts_with(&prefix) && sanitize_tool_name(&spec.name).is_some());
+        }
+
+        // Servers saved before their names had to differ: the first one is
+        // offered, which is also the one that runs.
+        let mut twin = state.mcp_servers[0].clone();
+        twin.id = "twin".to_string();
+        twin.name = "files".to_string();
+        state.mcp_servers.push(twin);
+        let specs = mcp_specs(&state);
+        assert_eq!(specs.len(), names.len());
+        assert!(specs.iter().all(|spec| spec.source == "MCP · Files"));
+
+        // A tag never hides a browser tool from the "never always" rule.
+        for name in ["page.goto", "page.evaluate", "open.url", "tab/new"] {
+            let wire = mcp_tool_wire_name(&state.mcp_servers[0], name);
+            assert!(is_never_always_allow_tool(&wire), "{wire}");
+        }
+    }
+
+    #[test]
+    fn saved_approvals_never_move_to_another_tool_on_upgrade() {
+        const SHARED: &str = "mcp__files__list_files";
+        let allowed = |state: &ToolsHubState, name: &str| {
+            let facts = tool_policy_facts(state, false, name);
+            let run = decide_tool_policy("local", facts, false, None, facts.never_always);
+            matches!(run, ToolPolicyDecision::Run { .. })
+        };
+        let catalog = |names: &[&str]| {
+            let mut server = test_server("files", "Files", McpTransport::Stdio);
+            // Switched-off tools count: the approval may be theirs.
+            server.discovered_tools = names
+                .iter()
+                .map(|n| discovered(n, *n != "off.tool"))
+                .collect();
+            server
+        };
+        // A file as the version before tagged names wrote it.
+        let old_file = |names: &[&str], grants: &[&str]| {
+            let dir = tempfile::tempdir().unwrap();
+            let state = ToolsHubState {
+                mcp_servers: vec![catalog(names)],
+                always_allowed_tools: grants.iter().map(|g| g.to_string()).collect(),
+                ..Default::default()
+            };
+            let mut json = serde_json::to_value(&state).unwrap();
+            assert_eq!(
+                json.as_object_mut().unwrap().remove("tagged_tool_names"),
+                Some(serde_json::Value::Bool(true))
+            );
+            fs::write(state_path(dir.path()), json.to_string()).unwrap();
+            dir
+        };
+
+        // "Always" was given to list.files, and must not let list_files run.
+        for names in [["list.files", "list_files"], ["list_files", "list.files"]] {
+            let dir = old_file(&names, &[SHARED, "web_search"]);
+            let mut state = load_tools_state(dir.path());
+            assert_eq!(state.always_allowed_tools, ["web_search"]);
+            let tagged = mcp_tool_wire_name(&state.mcp_servers[0], "list.files");
+            assert!(!allowed(&state, SHARED) && !allowed(&state, &tagged));
+
+            // Given again, it is saved for that tool alone, and stays.
+            apply_tool_approvals_patch(
+                &mut state,
+                ToolApprovalsPatch {
+                    add_always_allowed_tool: Some(SHARED.to_string()),
+                    ..Default::default()
+                },
+            );
+            save_tools_state(dir.path(), &state).unwrap();
+            let state = load_tools_state(dir.path());
+            assert!(allowed(&state, SHARED) && !allowed(&state, &tagged));
+        }
+
+        // The catalog changes later: the approval is gone before it can. The
+        // second one has no known owner at all.
+        for names in [&["list.files"][..], &["read"][..]] {
+            let dir = old_file(names, &[SHARED]);
+            let mut state = load_tools_state(dir.path());
+            state.mcp_servers[0] = catalog(&["list_files"]);
+            save_tools_state(dir.path(), &state).unwrap();
+            assert!(!allowed(&load_tools_state(dir.path()), SHARED));
+        }
+
+        // An approval only one tool can own is kept, whatever else is there.
+        let kept = ["mcp__files__read", "calculate"];
+        let dir = old_file(
+            &["read", "list.files", "off.tool", "off_tool"],
+            &["mcp__files__read", "mcp__files__off_tool", "calculate"],
+        );
+        assert_eq!(load_tools_state(dir.path()).always_allowed_tools, kept);
+    }
+
+    #[test]
+    fn a_cut_tool_name_keeps_the_never_always_rule() {
+        let mut server = test_server("web", "Web", McpTransport::Stdio);
+        let cut = [
+            format!("browser.{}_evaluate", "x".repeat(46)),
+            format!("browser.{}.evaluate", "x".repeat(80)),
+            format!("page {}.goto", "x".repeat(60)),
+        ];
+        server.discovered_tools = cut.iter().map(|name| discovered(name, true)).collect();
+        server.discovered_tools.push(discovered("list.files", true));
+        let mut state = ToolsHubState {
+            mcp_servers: vec![server],
+            ..Default::default()
+        };
+        let wire = |name: &str| mcp_tool_wire_name(&state.mcp_servers[0], name);
+        let names: Vec<String> = cut.iter().map(|name| wire(name)).collect();
+        let plain = wire("list.files");
+        let specs = build_active_tool_specs(&state, false);
+        let spec = |name: &str| specs.iter().find(|spec| spec.name == name).unwrap();
+        assert!(!spec(&plain).never_always && !spec("calculate").never_always);
+        let args = serde_json::json!({});
+        for name in &names {
+            // The wire name no longer tells; the server's own name does.
+            assert!(!is_never_always_allow_tool(name), "{name}");
+            assert!(spec(name).never_always, "{name}");
+            let facts = tool_policy_facts(&state, false, name);
+            let fx = AuthorityFixture::new("local", &[("c1", name, args.clone())], &[name]);
+            let ran = fx.run("c1", name, &args, None, Some(ApprovalGrant::Always), facts);
+            assert!(!ran.unwrap().persist_always, "{name}");
+        }
+
+        // No patch saves one, and one that is already saved is dropped.
+        let all = [names.clone(), vec![plain.clone()]].concat();
+        apply_tool_approvals_patch(
+            &mut state,
+            ToolApprovalsPatch {
+                always_allowed_tools: Some(all.clone()),
+                add_always_allowed_tool: Some(names[0].clone()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(state.always_allowed_tools, [plain.as_str()]);
+        state.always_allowed_tools = all;
+        let facts = tool_policy_facts(&state, false, &names[0]);
+        assert_eq!(
+            decide_tool_policy("local", facts, false, None, facts.never_always),
+            ToolPolicyDecision::Deny(TOOL_CALL_NEEDS_APPROVAL)
+        );
+        let dir = tempfile::tempdir().unwrap();
+        save_tools_state(dir.path(), &state).unwrap();
+        let loaded = load_tools_state(dir.path());
+        assert_eq!(loaded.always_allowed_tools, [plain]);
+    }
+
+    #[test]
     fn browser_navigation_and_script_tools_are_never_always_and_only_open_public_pages() {
         for name in [
             "navigate_page",
@@ -8094,6 +8378,8 @@ mod tests {
             "browser_evaluate",
             "puppeteer_navigate",
             "new-page",
+            "page.goto",
+            "open url",
             "mcp__chrome_devtools__navigate_page",
             "mcp__chrome_devtools__evaluate_script",
             "mcp__playwright__browser_tab_new",

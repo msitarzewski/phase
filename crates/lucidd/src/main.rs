@@ -2633,6 +2633,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let policy = policy.clone();
                         move |peer| consumer.authorized_circle_peers(&policy).contains(peer)
                     });
+                    offload.serve_slices()?;
                     rpc_traffic_tracker = Some(offload.traffic_tracker());
                     Some(offload)
                 };
@@ -2673,6 +2674,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     quorum_handle.set_spread_mode(startup_cfg.cluster_spread_mode);
                     quorum_handle.set_pause_on_relayed(startup_cfg.cluster_pause_on_relayed);
                     quorum_handle.set_exclude_local(startup_cfg.cluster_exclude_local);
+                    quorum_handle.set_gpu_order(startup_cfg.cluster_gpu_order.clone());
                     cluster_quorum = Some(quorum_handle);
                 }
                 let config = LlamaCppConfig {
@@ -3242,6 +3244,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .is_some_and(|queue| workload.public_cluster_idle(queue))
                 }
             }),
+            in_use_by_other: Arc::new({
+                let workload = rpc_workload_gate.clone();
+                move |caller| workload.in_use_by_other(caller)
+            }),
             rpc_runtime_sha256: managed_rpc_sha256.clone(),
             device_metadata: probed_device_metadata(cached_probe.clone()),
         };
@@ -3251,18 +3257,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             node_config_store.clone(),
             source,
         ));
-        let hydration_engine = Arc::new(lucidd::shard_worker::ShardHydrationEngine::new(
-            *discovery.local_peer_id(),
-            lucidd::shard_worker::default_slice_cache_dir(),
-            lucidd::shard_worker::default_rpc_hash_cache_dir(),
-            content_storage.as_ref().map(|(v, _)| v.clone()),
-            tor_socks5_active,
-        ));
+        let hydration_engine = Arc::new(
+            lucidd::shard_worker::ShardHydrationEngine::new(
+                *discovery.local_peer_id(),
+                lucidd::shard_worker::default_slice_cache_dir(),
+                lucidd::shard_worker::default_rpc_hash_cache_dir(),
+                content_storage.as_ref().map(|(v, _)| v.clone()),
+                tor_socks5_active,
+            )
+            .with_coordinator_pull(&discovery),
+        );
         discovery.set_shard_hydrate_handler(Some(
             lucidd::shard_worker::make_shard_hydrate_handler(
                 policy.clone(),
                 node_config_store.clone(),
                 hydration_engine,
+                rpc_workload_gate.clone(),
             ),
         ))?;
     }
@@ -3517,7 +3527,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             continue;
                         };
                         if lucidd::runtime_manager::is_mmproj_filename(&model_id)
-                            || lucidd::runtime_manager::is_mtp_draft_filename(&model_id)
+                            || lucidd::shard_plan::is_draft_head_file(&path, &model_id)
                         {
                             continue;
                         }

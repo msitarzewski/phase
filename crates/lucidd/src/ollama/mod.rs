@@ -1736,17 +1736,32 @@ fn verification_state_for_result(
 }
 
 fn public_dispatch_error(error: &RouterError) -> &'static str {
+    use crate::worker_llama::{HELPER_IN_USE_REFUSAL, HELPER_NOT_CONNECTED_REFUSAL};
+    const HELPER_IN_USE: &str =
+        "A helper this model needs is in use by another computer. Try again when it is free.";
+    const HELPER_NOT_CONNECTED: &str =
+        "Remote cluster helper did not attach in time while loading this model. Retry in a moment.";
     match error {
         RouterError::Relay(detail) if detail.contains("not authorized") => {
             "Access is not authorized. Join with a valid network invitation."
         }
-        RouterError::Relay(detail) if detail.contains("trusted-circle RPC") => {
-            "Remote cluster helper did not attach in time while loading this model. Retry in a moment."
+        RouterError::Relay(detail) if detail.contains(HELPER_IN_USE_REFUSAL) => HELPER_IN_USE,
+        // The second wording comes from nodes on LUCID 0.3.9 and older.
+        RouterError::Relay(detail)
+            if detail.contains(HELPER_NOT_CONNECTED_REFUSAL)
+                || detail.contains("trusted-circle RPC") =>
+        {
+            HELPER_NOT_CONNECTED
         }
         RouterError::Relay(_) => "Network model request failed. Check your connection or retry.",
         RouterError::Worker(detail) => {
-            let lower = detail.to_string().to_ascii_lowercase();
-            if lower.contains("rpc")
+            let detail = detail.to_string();
+            let lower = detail.to_ascii_lowercase();
+            if detail.contains(HELPER_IN_USE_REFUSAL) {
+                HELPER_IN_USE
+            } else if detail.contains(HELPER_NOT_CONNECTED_REFUSAL) {
+                HELPER_NOT_CONNECTED
+            } else if lower.contains("rpc")
                 && (lower.contains("allocate") || lower.contains("out of memory"))
             {
                 "Cluster helper GPU ran out of memory while loading this model. Close other GPU workloads on your helper or lower its share budget."
@@ -2930,6 +2945,7 @@ async fn handle_consumer_status(State(state): State<AppState>, headers: HeaderMa
             "cluster_spread_mode": node_cfg.cluster_spread_mode,
             "cluster_pause_on_relayed": node_cfg.cluster_pause_on_relayed,
             "cluster_exclude_local": node_cfg.cluster_exclude_local,
+            "cluster_gpu_order": node_cfg.cluster_gpu_order,
             "disk_budget_bytes": node_cfg.disk_budget_bytes,
             "peer_labels": node_cfg.peer_labels,
             "providing_models": node_cfg.approved_provide_models,
@@ -4761,7 +4777,7 @@ struct SettingsUpdateRequest {
     manual_pause: Option<bool>,
     #[serde(default)]
     auto_pause_on_battery: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present_or_null")]
     thermal_limit_c: Option<Option<f32>>,
     #[serde(default)]
     serve_model_content: Option<bool>,
@@ -4787,6 +4803,10 @@ struct SettingsUpdateRequest {
     /// Exclude this coordinator's GPU from slice placement (helpers-only pool).
     #[serde(default)]
     cluster_exclude_local: Option<bool>,
+    /// Order GPUs are filled in: helper PeerIds and `"local"` for this device.
+    /// An empty list goes back to the automatic order.
+    #[serde(default)]
+    cluster_gpu_order: Option<Vec<String>>,
     /// Replaces every per-model slice-count override (`model CID → N`).
     #[serde(default)]
     cluster_slice_overrides: Option<std::collections::BTreeMap<String, u32>>,
@@ -4931,6 +4951,9 @@ async fn handle_control_settings(
         if let Some(exclude_local) = req.cluster_exclude_local {
             cfg.cluster_exclude_local = exclude_local;
         }
+        if let Some(order) = req.cluster_gpu_order.clone() {
+            cfg.cluster_gpu_order = order;
+        }
         if let Some(budget) = req.cluster_helper_budget_bytes {
             cfg.cluster_helper_budget_bytes = budget.filter(|bytes| *bytes > 0);
         }
@@ -5000,29 +5023,6 @@ async fn handle_control_settings(
         || node_cfg.cluster_auto_split != prev_cfg.cluster_auto_split
         || node_cfg.cluster_enabled != prev_cfg.cluster_enabled;
 
-    if let Some(quorum) = state.router.cluster_quorum() {
-        if node_cfg.cluster_spread_mode != prev_cfg.cluster_spread_mode {
-            quorum.set_spread_mode(node_cfg.cluster_spread_mode);
-        }
-        if node_cfg.cluster_pause_on_relayed != prev_cfg.cluster_pause_on_relayed {
-            quorum.set_pause_on_relayed(node_cfg.cluster_pause_on_relayed);
-        }
-        if node_cfg.cluster_exclude_local != prev_cfg.cluster_exclude_local {
-            quorum.set_exclude_local(node_cfg.cluster_exclude_local);
-        }
-    }
-
-    if !rpc_config_changed
-        && (node_cfg.cluster_helper_budget_bytes != prev_cfg.cluster_helper_budget_bytes
-            || node_cfg.cluster_slice_overrides != prev_cfg.cluster_slice_overrides)
-    {
-        if let Some(quorum) = state.router.cluster_quorum().cloned() {
-            tokio::spawn(async move {
-                quorum.rebalance(std::time::Duration::from_secs(5)).await;
-            });
-        }
-    }
-
     let pol_cfg = match state.policy.update_config(|pol| {
         if let Some(enabled) = req.providing_enabled {
             pol.serve_models = if enabled {
@@ -5081,6 +5081,9 @@ async fn handle_control_settings(
                 if req.cluster_exclude_local.is_some() {
                     cfg.cluster_exclude_local = prev_cfg.cluster_exclude_local;
                 }
+                if req.cluster_gpu_order.is_some() {
+                    cfg.cluster_gpu_order = prev_cfg.cluster_gpu_order.clone();
+                }
                 if req.cluster_helper_budget_bytes.is_some() {
                     cfg.cluster_helper_budget_bytes = prev_cfg.cluster_helper_budget_bytes;
                 }
@@ -5126,6 +5129,33 @@ async fn handle_control_settings(
             );
         }
     };
+    // Only now that both files are saved: a rolled-back change must not stay
+    // in effect here.
+    if let Some(quorum) = state.router.cluster_quorum() {
+        if node_cfg.cluster_spread_mode != prev_cfg.cluster_spread_mode {
+            quorum.set_spread_mode(node_cfg.cluster_spread_mode);
+        }
+        if node_cfg.cluster_pause_on_relayed != prev_cfg.cluster_pause_on_relayed {
+            quorum.set_pause_on_relayed(node_cfg.cluster_pause_on_relayed);
+        }
+        if node_cfg.cluster_exclude_local != prev_cfg.cluster_exclude_local {
+            quorum.set_exclude_local(node_cfg.cluster_exclude_local);
+        }
+        if node_cfg.cluster_gpu_order != prev_cfg.cluster_gpu_order {
+            quorum.set_gpu_order(node_cfg.cluster_gpu_order.clone());
+        }
+    }
+
+    if !rpc_config_changed
+        && (node_cfg.cluster_helper_budget_bytes != prev_cfg.cluster_helper_budget_bytes
+            || node_cfg.cluster_slice_overrides != prev_cfg.cluster_slice_overrides)
+    {
+        if let Some(quorum) = state.router.cluster_quorum().cloned() {
+            tokio::spawn(async move {
+                quorum.rebalance(std::time::Duration::from_secs(5)).await;
+            });
+        }
+    }
     // Stop before clearing the peer catalog, under the same mutation guard,
     // so an immediate disable/re-enable is a fresh identity and stale network
     // work from the old generation cannot refill the catalog after revocation.
@@ -5175,6 +5205,7 @@ async fn handle_control_settings(
             "cluster_spread_mode": node_cfg.cluster_spread_mode,
             "cluster_pause_on_relayed": node_cfg.cluster_pause_on_relayed,
             "cluster_exclude_local": node_cfg.cluster_exclude_local,
+            "cluster_gpu_order": node_cfg.cluster_gpu_order,
             "cluster_slice_overrides": node_cfg.cluster_slice_overrides,
             "restart_required": rpc_config_changed,
             "policy": {
@@ -5483,6 +5514,7 @@ async fn handle_control_cluster(
             "cluster_spread_mode": node_cfg.cluster_spread_mode,
             "cluster_pause_on_relayed": node_cfg.cluster_pause_on_relayed,
             "cluster_exclude_local": node_cfg.cluster_exclude_local,
+            "cluster_gpu_order": node_cfg.cluster_gpu_order,
             "cluster_slice_overrides": node_cfg.cluster_slice_overrides,
             "quorum": quorum_views,
             "active_rpc_offload": state.router.local_worker_uses_rpc_offload(),

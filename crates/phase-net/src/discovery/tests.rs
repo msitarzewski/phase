@@ -1374,6 +1374,100 @@ async fn circuit_relay_survives_bootstrap_dial_with_outbound_only_destination() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blob_transfers_reach_only_their_peer_and_leave_general_serving_alone() {
+    let _loopback_test = acquire_loopback_test_gate().await;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let requester = Discovery::new(DiscoveryConfig::default()).expect("requester");
+    let server = Discovery::new(DiscoveryConfig::default()).expect("server");
+    let requester_peer = *requester.local_peer_id();
+    let server_peer = *server.local_peer_id();
+    server
+        .listen("/ip4/127.0.0.1/tcp/0")
+        .await
+        .expect("server listen");
+    let mut server_addr = loopback_dial_addr(&server).await;
+    server_addr.push(Protocol::P2p(server_peer));
+    requester
+        .dial_peer(&server_addr.to_string())
+        .await
+        .expect("requester dial server");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !server
+            .reachability_snapshot()
+            .await
+            .unwrap()
+            .local_network_peers
+            .contains(&requester_peer)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a loopback connection counts as local on both ends");
+    assert_eq!(
+        requester
+            .reachability_snapshot()
+            .await
+            .unwrap()
+            .local_network_peers,
+        vec![server_peer]
+    );
+
+    // Each handler answers with its own name as the rejection reason.
+    let named = |name: &'static str| -> BlobStreamHandler {
+        Arc::new(move |_peer, request, frames| {
+            Box::pin(async move {
+                let _ = frames
+                    .send(blob_frame(
+                        request.content_id,
+                        BlobStreamFrameKind::Rejected {
+                            reason: name.to_string(),
+                        },
+                    ))
+                    .await;
+            })
+        })
+    };
+    let ask = |metadata: &'static [u8]| {
+        let requester = &requester;
+        async move {
+            let mut stream = requester
+                .open_blob_stream(server_peer, blob_request([9; 32], 0, metadata.to_vec()))
+                .await?;
+            match stream.next_frame().await?.kind {
+                BlobStreamFrameKind::Rejected { reason } => anyhow::Ok(reason),
+                other => panic!("unexpected frame {other:?}"),
+            }
+        }
+    };
+
+    let open = Arc::new(AtomicBool::new(false));
+    let peer_open = open.clone();
+    server
+        .set_blob_transfer_handler(Some(BlobTransferHandler::new(
+            move |peer| *peer == requester_peer && peer_open.load(Ordering::Acquire),
+            |_, request| request.metadata == b"transfer",
+            named("transfer"),
+        )))
+        .unwrap();
+    // No transfer for this peer and no general serving: nothing is read.
+    assert!(ask(b"transfer").await.is_err());
+    open.store(true, Ordering::Release);
+    assert_eq!(ask(b"transfer").await.unwrap(), "transfer");
+    // Other requests from that peer do not turn general serving on.
+    assert_eq!(ask(b"").await.unwrap(), "no blob stream handler installed");
+
+    server
+        .set_blob_stream_handler(Some(named("general")))
+        .unwrap();
+    assert_eq!(ask(b"").await.unwrap(), "general");
+    assert_eq!(ask(b"transfer").await.unwrap(), "transfer");
+    open.store(false, Ordering::Release);
+    assert_eq!(ask(b"transfer").await.unwrap(), "general");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn blob_stream_loopback_resumes_streams_rejects_and_bounds_frames() {
     let _loopback_test = acquire_loopback_test_gate().await;
     use std::sync::atomic::{AtomicBool, Ordering};

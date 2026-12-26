@@ -3781,6 +3781,7 @@ impl ModelRegistry {
                     installed.size_bytes
                 );
             }
+            refuse_unusable_gguf(&installed.path)?;
             publish_worker_model_link(
                 &installed.path,
                 &verified_model_dir,
@@ -4976,6 +4977,14 @@ fn hash_open_gguf(file: &mut fs::File, expected_size: u64) -> Result<BlobId> {
     BlobId::from_hex(&hex::encode(hasher.finish().as_ref())).context("encode source GGUF SHA-256")
 }
 
+/// Refuse a GGUF that can never run as a model here, whichever way it arrived.
+fn refuse_unusable_gguf(path: &Path) -> Result<()> {
+    match crate::shard_plan::gguf_llama_cpp_incompatibility(path) {
+        Some(reason) => bail!(reason),
+        None => Ok(()),
+    }
+}
+
 fn import_gguf_bytes(
     artifact_store: &ArtifactStore,
     source_root: &Path,
@@ -5000,6 +5009,7 @@ fn import_gguf_bytes(
         bail!("source model must have the .gguf extension");
     }
 
+    refuse_unusable_gguf(canonical_source)?;
     materialize_gguf(artifact_store, verified_model_dir, source, cache)
 }
 
@@ -5027,6 +5037,7 @@ fn import_gguf_file_bytes(
         bail!("source model must have .gguf extension or valid GGUF header");
     }
 
+    refuse_unusable_gguf(canonical_source)?;
     materialize_gguf(artifact_store, verified_model_dir, source, cache)
 }
 

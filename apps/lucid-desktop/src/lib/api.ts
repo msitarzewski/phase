@@ -75,6 +75,7 @@ export interface DaemonStatus {
   cluster_spread_mode?: ClusterSpreadMode;
   cluster_pause_on_relayed?: boolean;
   cluster_exclude_local?: boolean;
+  cluster_gpu_order?: string[];
   onboarding_completed: boolean;
   /** Opt-in ("Discover for me") extended read-only discovery of local engines & GGUF stores. */
   auto_discover_local_models?: boolean;
@@ -546,7 +547,7 @@ export interface ClusterQuorumHelper {
   label: string;
   slices: number;
   backend: string | null;
-  status: "online" | "stale" | "refused" | "update_required" | string;
+  status: "online" | "stale" | "refused" | "in_use" | "update_required" | string;
   usable_bytes?: number;
   hardware_summary?: string | null;
 }
@@ -576,6 +577,7 @@ export interface ClusterStatus {
   cluster_spread_mode?: ClusterSpreadMode;
   cluster_pause_on_relayed?: boolean;
   cluster_exclude_local?: boolean;
+  cluster_gpu_order?: string[];
   quorum?: ClusterQuorumModel[];
   active_rpc_offload?: boolean | null;
   trust_label?: string | null;
@@ -607,6 +609,7 @@ export interface ClusterStatusResponse {
   cluster_spread_mode?: ClusterSpreadMode;
   cluster_pause_on_relayed?: boolean;
   cluster_exclude_local?: boolean;
+  cluster_gpu_order?: string[];
 }
 
 export interface TelemetryQuorum {
@@ -1201,6 +1204,7 @@ export const lucidApi = {
     cluster_spread_mode?: ClusterSpreadMode;
     cluster_pause_on_relayed?: boolean;
     cluster_exclude_local?: boolean;
+    cluster_gpu_order?: string[];
     chat_app_url?: string;
     llama_ctx_size?: number;
     llama_kv_cache_q8?: boolean;
