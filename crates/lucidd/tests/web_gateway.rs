@@ -2872,6 +2872,115 @@ async fn web_gateway_follow_up_searches_name_the_subject_or_fall_back() {
 }
 
 #[tokio::test]
+async fn web_gateway_new_questions_send_no_earlier_detail_to_the_search_provider() {
+    // Nothing found fits any question here, so every allowed retry is made.
+    let grounder = Arc::new(StubWebGrounder::new(Ok(WebGrounding {
+        sources: vec![WebSource {
+            title: "Gardening tips".into(),
+            url: "https://example.org/garden".into(),
+            host: "example.org".into(),
+            kind: "search".into(),
+        }],
+        context_text: "Water the roses.".into(),
+        notice: None,
+        provider_label: Some("Brave".into()),
+    })));
+    let mock = Arc::new(MockBackend::default());
+    let state = WebGatewayState::new(mock.clone(), WebGatewayConfig::default())
+        .unwrap()
+        .with_web_grounder(grounder.clone());
+    let router = build_web_gateway_router(state);
+    let mut client = 0;
+    let mut searched = async |earlier: [&str; 2], latest: &str, rewrite, search_query| {
+        mock.replies.lock().unwrap().clear();
+        mock.replies.lock().unwrap().extend(rewrite);
+        grounder.seen_prompts.lock().unwrap().clear();
+        let mut ask = json!({
+            "model": "public-model",
+            "web_search": true,
+            "messages": [
+                {"role": "user", "content": earlier[0]},
+                {"role": "assistant", "content": earlier[1]},
+                {"role": "user", "content": latest},
+            ],
+        });
+        if let Some(query) = search_query {
+            ask["search_query"] = json!(query);
+        }
+        client += 1;
+        let raw = body(post(&router, &client_ip(client), ask).await).await;
+        assert!(raw.contains("\"done\":true"), "raw={raw}");
+        grounder.seen_prompts.lock().unwrap().clone()
+    };
+    let orchid = [
+        "Tell me about Project Orchid",
+        "Project Orchid moves the Austin office. Dana Reyes leads it.",
+    ];
+    let booking = ["My Tokyo booking code is QZX713", "Noted."];
+    let tokyo = "What is the population of Tokyo?";
+
+    // The model adds what was said earlier: the question is searched as typed.
+    for rewrite in [
+        "Project Orchid Dana Reyes Tokyo population",
+        "Project Orchid population",
+        "Tokyo population Dana",
+    ] {
+        assert_eq!(searched(orchid, tokyo, Some(rewrite), None).await, [tokyo]);
+    }
+    // An earlier message that shares a word is no retry, with or without a good
+    // rewrite, nor when the page wrote the search.
+    assert_eq!(searched(booking, tokyo, None, None).await, [tokyo]);
+    assert_eq!(
+        searched(booking, tokyo, Some("Tokyo population"), None).await,
+        ["Tokyo population"]
+    );
+    assert_eq!(
+        searched(booking, tokyo, None, Some("Tokyo residents")).await,
+        ["Tokyo residents", tokyo]
+    );
+    // "Retry" or "verify" as a topic does not ask for the earlier question.
+    let policy = "What is the AWS retry policy?";
+    for topic in [policy, "How to verify email?"] {
+        assert_eq!(searched(booking, topic, None, None).await, [topic]);
+    }
+    assert_eq!(
+        searched(booking, policy, None, Some("AWS backoff")).await,
+        ["AWS backoff", policy]
+    );
+
+    // A follow-up borrows its subject, but not everything around it.
+    assert_eq!(
+        searched(orchid, "Who leads it?", Some("Project Orchid leader"), None).await,
+        ["Project Orchid leader"]
+    );
+    assert_eq!(
+        searched(
+            orchid,
+            "Who leads it?",
+            Some("Dana Reyes leads Project Orchid Austin"),
+            None
+        )
+        .await,
+        ["Who leads it?"]
+    );
+    // Asking for the earlier question again still searches it.
+    let earlier = "What is the capital of Peru?";
+    let peru = [earlier, "Lima."];
+    for again in [
+        "Search again",
+        "No, try again.",
+        "Check that please",
+        "Are you sure about Lima?",
+    ] {
+        assert_eq!(
+            searched(peru, again, None, None).await[0],
+            earlier,
+            "{again}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn web_gateway_verification_followup_and_independent_cross_model_audit() {
     let grounder = Arc::new(StubWebGrounder::new(Ok(WebGrounding {
         sources: vec![WebSource {
