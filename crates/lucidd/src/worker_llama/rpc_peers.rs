@@ -301,8 +301,9 @@ impl RpcTrafficTracker {
 /// `u64`; content requests carry no metadata at all.
 const SLICE_REQUEST_TAG: &[u8] = b"lucid-slice/1\0";
 /// Tensors closer together than this travel in one range. The gap holds
-/// alignment padding and the small tensors the index leaves out.
-const SLICE_SPAN_MAX_GAP_BYTES: u64 = 1024 * 1024;
+/// alignment padding and the small tensors the index leaves out; it is too
+/// short for any tensor the index lists, so none of another helper's fit.
+const SLICE_SPAN_MAX_GAP_BYTES: u64 = crate::shard_plan::SLICE_HYDRATION_MIN_TENSOR_BYTES - 1;
 /// How often a running transfer re-checks that its helper is still allowed.
 const SLICE_RECHECK_CHUNKS: u32 = 256;
 
@@ -359,12 +360,21 @@ struct SliceGrant {
     ranges: Vec<(u64, u64)>,
     allowed: Box<dyn Fn() -> bool + Send + Sync>,
     sent: Option<Arc<AtomicU64>>,
+    /// Closes when the [`SliceShare`] is dropped.
+    live: watch::Receiver<()>,
+}
+
+impl SliceGrant {
+    fn is_live(&self) -> bool {
+        self.live.has_changed().is_ok() && (self.allowed)()
+    }
 }
 
 /// One helper's permission to pull its slices of one model. Dropping it ends
 /// the permission, including for a transfer that is under way.
 pub(crate) struct SliceShare {
     _grant: Arc<SliceGrant>,
+    _live: watch::Sender<()>,
 }
 
 /// What this coordinator is sharing with its helpers right now.
@@ -379,21 +389,24 @@ struct SliceShares {
 }
 
 impl SliceShares {
-    fn share(&self, grant: SliceGrant) -> SliceShare {
+    fn share(&self, grant: SliceGrant, live: watch::Sender<()>) -> SliceShare {
         let grant = Arc::new(grant);
         if let Ok(mut grants) = self.grants.lock() {
             grants.retain(|other| other.strong_count() > 0);
             grants.push(Arc::downgrade(&grant));
         }
-        SliceShare { _grant: grant }
+        SliceShare {
+            _grant: grant,
+            _live: live,
+        }
     }
 
-    fn find(&self, matches: impl Fn(&SliceGrant) -> bool) -> Option<Weak<SliceGrant>> {
+    fn find(&self, matches: impl Fn(&SliceGrant) -> bool) -> Option<Arc<SliceGrant>> {
         let grants = self.grants.lock().ok()?;
         grants
             .iter()
-            .find(|grant| grant.upgrade().is_some_and(|grant| matches(&grant)))
-            .cloned()
+            .filter_map(Weak::upgrade)
+            .find(|grant| grant.live.has_changed().is_ok() && matches(grant))
     }
 
     fn handler(&self) -> BlobTransferHandler {
@@ -433,16 +446,28 @@ impl SliceShares {
             send_rejection(&frames, model, "content unavailable").await;
             return;
         };
-        let Some(path) = grant
-            .upgrade()
-            .filter(|grant| (grant.allowed)())
-            .map(|grant| grant.path.clone())
-        else {
+        if !grant.is_live() {
             send_rejection(&frames, model, "content unavailable").await;
             return;
-        };
+        }
+        let mut live = grant.live.clone();
+        tokio::select! {
+            biased;
+            // Ending without `Eof` tells the helper the transfer was cut short.
+            _ = live.changed() => {}
+            () = Self::send(&grant, start, end, &frames) => {}
+        }
+    }
+
+    async fn send(
+        grant: &SliceGrant,
+        start: u64,
+        end: u64,
+        frames: &mpsc::Sender<BlobStreamFrame>,
+    ) {
+        let model = grant.model;
         let opened = async {
-            let mut file = tokio::fs::File::open(&path).await?;
+            let mut file = tokio::fs::File::open(&grant.path).await?;
             let metadata = file.metadata().await?;
             if !metadata.is_file() || metadata.len() < end {
                 return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
@@ -453,8 +478,8 @@ impl SliceShares {
         let mut file = match opened.await {
             Ok(file) => file,
             Err(error) => {
-                tracing::warn!(%peer, %error, "could not read the model file to share its slices");
-                send_rejection(&frames, model, "stored content is unavailable").await;
+                tracing::warn!(peer = %grant.peer, %error, "could not read the model file to share its slices");
+                send_rejection(frames, model, "stored content is unavailable").await;
                 return;
             }
         };
@@ -469,10 +494,8 @@ impl SliceShares {
         let mut chunks = 0_u32;
         let mut buffer = vec![0_u8; phase_net::BLOB_STREAM_MAX_CHUNK_BYTES];
         while offset < end {
-            // Ending without `Eof` tells the helper the transfer was cut short.
-            let Some(live) = grant.upgrade() else { return };
             chunks = chunks.wrapping_add(1);
-            if chunks.is_multiple_of(SLICE_RECHECK_CHUNKS) && !(live.allowed)() {
+            if chunks.is_multiple_of(SLICE_RECHECK_CHUNKS) && !grant.is_live() {
                 return;
             }
             let want = (end - offset).min(buffer.len() as u64) as usize;
@@ -488,7 +511,7 @@ impl SliceShares {
                 return;
             }
             offset += read as u64;
-            if let Some(sent) = &live.sent {
+            if let Some(sent) = &grant.sent {
                 sent.fetch_add(read as u64, Ordering::Relaxed);
             }
         }
@@ -582,7 +605,8 @@ impl RpcPeerOffload {
         tensors: &[SliceTensorEntry],
         allowed: impl Fn() -> bool + Send + Sync + 'static,
     ) -> SliceShare {
-        self.slice_shares.share(SliceGrant {
+        let (sender, live) = watch::channel(());
+        let grant = SliceGrant {
             peer,
             model,
             path,
@@ -595,7 +619,9 @@ impl RpcPeerOffload {
                 .traffic
                 .slot_for(peer)
                 .map(|slot| slot.counters.bytes_to_remote),
-        })
+            live,
+        };
+        self.slice_shares.share(grant, sender)
     }
 
     /// Apply live coordinator-side enrollment per individual RPC peer.
@@ -1494,6 +1520,7 @@ where
             writer.write_all(&out_hdr).await?;
             writer.write_all(&set_hdr).await?;
             let mut remaining = expected_len;
+            let mut sha = Sha256::new();
             while remaining > 0 {
                 let to_read =
                     usize::try_from(remaining.min(copy_buf.len() as u64)).unwrap_or(copy_buf.len());
@@ -1504,8 +1531,18 @@ where
                         "hydrated slice file truncated during replay",
                     ));
                 }
-                writer.write_all(&copy_buf[..n]).await?;
+                sha.update(&copy_buf[..n]);
                 remaining -= n as u64;
+                // A file damaged on disk never completes a tensor. Without it,
+                // the next load fetches the slice again.
+                if remaining == 0 && sha.finalize_reset().as_slice() != digest {
+                    let _ = tokio::fs::remove_file(&cache_path).await;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("hydrated slice {digest_hex} is damaged on disk"),
+                    ));
+                }
+                writer.write_all(&copy_buf[..n]).await?;
             }
             writer.flush().await?;
             continue;
@@ -2153,6 +2190,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ending_a_share_stops_every_transfer_that_uses_it() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut file, &vec![7_u8; 4 << 20]).unwrap();
+        let shares = SliceShares::default();
+        let peer = PeerId::random();
+        let (sender, live) = watch::channel(());
+        let share = shares.share(
+            SliceGrant {
+                peer,
+                model: [3; 32],
+                path: file.path().to_path_buf(),
+                ranges: vec![(0, 4 << 20)],
+                allowed: Box::new(|| true),
+                sent: None,
+                live,
+            },
+            sender,
+        );
+        // Two at once, as helpers pull, each stuck on a reader that stopped.
+        let mut transfers = Vec::new();
+        for _ in 0..2 {
+            let (frames, mut reader) = mpsc::channel(1);
+            let shares = shares.clone();
+            let request = BlobStreamRequest {
+                schema_version: phase_net::BLOB_STREAM_SCHEMA_VERSION,
+                content_id: [3; 32],
+                offset: 0,
+                deadline_unix_ms: u64::MAX,
+                idle_timeout_ms: 60_000,
+                metadata: slice_request_metadata(4 << 20),
+            };
+            let transfer = tokio::spawn(async move { shares.serve(peer, request, frames).await });
+            let first = reader.recv().await.unwrap().kind;
+            assert!(matches!(first, BlobStreamFrameKind::Accepted { .. }));
+            transfers.push((transfer, reader));
+        }
+        drop(share);
+        for (transfer, _reader) in transfers {
+            tokio::time::timeout(Duration::from_secs(5), transfer)
+                .await
+                .expect("the transfer ends with the share")
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn wire_dedup_round_trips_set_tensor_and_saves_bandwidth() {
         let cache_dir = tempfile::tempdir().unwrap();
         // 256 KiB tensor payload (well below ggml-rpc's 10 MiB threshold!)
@@ -2218,8 +2301,27 @@ mod tests {
             "helper replay must reconstruct the exact ggml-rpc stream byte-for-byte"
         );
 
-        // Removing the cached file must fail closed on replay.
-        std::fs::remove_file(cache_dir.path().join(&digest_hex)).unwrap();
+        // A slice damaged on disk, same length, never completes its tensor and
+        // is dropped, so the next load fetches it again.
+        let cached = cache_dir.path().join(&digest_hex);
+        let mut damaged = payload.clone();
+        damaged[1000] ^= 1;
+        std::fs::write(&cached, &damaged).unwrap();
+        let mut partial_replay = Vec::new();
+        let err = pump_dedup_tunnel_to_rpc_server(
+            std::io::Cursor::new(&wire),
+            &mut partial_replay,
+            cache_dir.path().to_path_buf(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            partial_replay.len() < hello().len() + GGML_RPC_FRAME_HEADER_BYTES + hit_total as usize
+        );
+        assert!(!cached.exists());
+
+        // A missing file must fail closed on replay.
         let mut failed_replay = Vec::new();
         let err = pump_dedup_tunnel_to_rpc_server(
             std::io::Cursor::new(&wire),

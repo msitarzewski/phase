@@ -2528,6 +2528,14 @@ impl Discovery {
             .map_err(|_| anyhow!("Discovery driver dropped reply"))
     }
 
+    /// Whether `peer` is directly connected over a private network right now.
+    /// See [`ReachabilitySnapshot::local_network_peers`].
+    pub async fn is_on_local_network(&self, peer: &PeerId) -> bool {
+        self.reachability_snapshot()
+            .await
+            .is_ok_and(|snapshot| snapshot.local_network_peers.contains(peer))
+    }
+
     /// Whether the swarm has LAN multicast discovery enabled.
     pub fn mdns_enabled(&self) -> bool {
         self.mdns_enabled

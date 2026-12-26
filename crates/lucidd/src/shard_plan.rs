@@ -3223,6 +3223,10 @@ pub fn build_slice_hydration_manifest(
         .tensors
         .iter()
         .filter(|entry| entry.layer >= layer_start && entry.layer < layer_end)
+        // The tunnel sends larger tensors whole, so a saved copy goes unused.
+        .filter(|entry| {
+            entry.size <= crate::worker_llama::rpc_peers::LUCID_RPC_DEDUP_MAX_PAYLOAD_BYTES as u64
+        })
         .cloned()
         .collect();
     let manifest = SliceHydrationManifest {
@@ -5007,6 +5011,15 @@ mod tests {
                     offset: 4096,
                     size: 256 * 1024,
                     sha256_hex: "b".repeat(64),
+                    fnv64_hex: None,
+                },
+                // Too large for the tunnel to skip, so never copied ahead.
+                SliceTensorEntry {
+                    name: "blk.1.ffn_down_exps.weight".into(),
+                    layer: 1,
+                    offset: 1024 * 1024,
+                    size: 600 * 1024 * 1024,
+                    sha256_hex: "e".repeat(64),
                     fnv64_hex: None,
                 },
                 SliceTensorEntry {

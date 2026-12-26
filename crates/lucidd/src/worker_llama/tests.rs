@@ -3567,6 +3567,60 @@ async fn helpers_on_this_network_get_their_slices_from_the_coordinator() {
     );
 }
 
+/// A helper from before slices came from the coordinator can only download.
+#[tokio::test]
+async fn a_helper_that_cannot_fetch_from_here_is_given_the_download_address() {
+    use crate::shard_worker::{ShardHydrateControlRequest, ShardHydrateControlResponse};
+
+    let pair = SliceSharingPair::start().await;
+    let sources = pair.sources.clone();
+    pair.helper_net
+        .set_shard_hydrate_handler(Some(phase_net::ShardHydrateHandler::new(
+            move |_, request| {
+                let sources = sources.clone();
+                async move {
+                    let Ok(ShardHydrateControlRequest::Start { signed_manifest }) =
+                        serde_json::from_slice(&request)
+                    else {
+                        return phase_net::ShardHydrateReply::Refused("unexpected".into());
+                    };
+                    let manifest = signed_manifest.manifest;
+                    let downloads = manifest.source_url.is_some();
+                    sources.lock().unwrap().push(manifest.source_url.clone());
+                    let ready: Vec<String> = manifest
+                        .tensors
+                        .iter()
+                        .filter(|_| downloads)
+                        .map(|tensor| tensor.sha256_hex.clone())
+                        .collect();
+                    let reply = ShardHydrateControlResponse {
+                        model_cid_hex: manifest.model_cid_hex,
+                        state: if downloads { "ready" } else { "partial" }.into(),
+                        ready_tensors: ready.len() as u32,
+                        total_tensors: manifest.tensors.len() as u32,
+                        ready_bytes: 0,
+                        total_bytes: 0,
+                        bytes_per_sec: 0,
+                        ready_sha256s: ready,
+                        error: (!downloads)
+                            .then(|| crate::shard_worker::NO_SLICE_SOURCE.to_string()),
+                        received_bytes: 0,
+                    };
+                    phase_net::ShardHydrateReply::Ok(serde_json::to_vec(&reply).unwrap())
+                }
+            },
+        )))
+        .unwrap();
+    assert_eq!(pair.hydrate().await.len(), 2);
+    let sources = pair.sources.lock().unwrap().clone();
+    assert_eq!(sources.len(), 2);
+    assert_eq!(sources[0], None);
+    assert!(sources[1]
+        .as_deref()
+        .unwrap()
+        .starts_with("https://huggingface.co/"));
+}
+
 #[tokio::test]
 async fn a_helper_can_read_only_the_slices_shared_with_it() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -3734,6 +3788,10 @@ fn slice_spans_join_neighbours_and_respect_the_size_limit() {
             (20 * MIB, 21 * MIB)
         ]
     );
+    // The gap can hold padding and small tensors, never one the index lists.
+    let listed = crate::shard_plan::SLICE_HYDRATION_MIN_TENSOR_BYTES;
+    let apart = |gap| ranges(vec![tensor(0, MIB), tensor(MIB + gap, MIB)], u64::MAX).len();
+    assert_eq!((apart(listed - 1), apart(listed)), (1, 2));
     // A tensor over the limit still travels, alone.
     assert_eq!(
         ranges(vec![tensor(8, 9 * MIB)], MIB),
