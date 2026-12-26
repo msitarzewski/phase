@@ -672,6 +672,100 @@ async fn a_gpu_order_applies_live_and_moves_an_idle_model_back_to_a_returning_fa
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_new_gpu_order_waits_for_a_running_answer_but_a_lost_helper_does_not() {
+    let cluster = cluster(CID, 6, &[4, 4]);
+    let [first, second] = [cluster.helpers[0], cluster.helpers[1]];
+    let ahead = |peer: PeerId| vec![peer.to_string(), THIS_DEVICE.to_string()];
+    cluster.handle.set_gpu_order(ahead(first));
+    cluster.poll().await;
+    cluster.poll().await;
+    let answering = ready_plan_of(&cluster);
+    assert_eq!(answering.helpers, [first]);
+
+    // Loading, then answering: the plan in use stays, whatever the order.
+    cluster.handle.report_loading(CID, answering.fingerprint());
+    cluster.handle.set_gpu_order(ahead(second));
+    assert_eq!(
+        ready_plan_of(&cluster).fingerprint(),
+        answering.fingerprint()
+    );
+    let generation = cluster.handle.begin_generation(CID);
+    cluster.handle.report_loaded(CID, answering.fingerprint());
+    cluster.poll().await;
+    assert_eq!(
+        ready_plan_of(&cluster).fingerprint(),
+        answering.fingerprint()
+    );
+
+    // The next evaluation after the answer applies it, without an idle wait.
+    drop(generation);
+    cluster.poll().await;
+    assert_eq!(ready_plan_of(&cluster).helpers, [second]);
+
+    // Losing the helper replaces the plan even while it answers.
+    let _generation = cluster.handle.begin_generation(CID);
+    cluster.handle.report_helpers_lost(&[second]);
+    assert_eq!(ready_plan_of(&cluster).helpers, [first]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_saved_gpu_order_applies_to_an_unused_model_as_soon_as_the_helper_counts() {
+    // The whole model fits here, so the first poll plans it without helpers.
+    let cluster = cluster(CID, 16, &[4]);
+    let helper = cluster.helpers[0];
+    cluster
+        .handle
+        .set_gpu_order(vec![helper.to_string(), THIS_DEVICE.to_string()]);
+    cluster.poll().await;
+    assert!(!ready_plan_of(&cluster).uses_helpers());
+    cluster.poll().await;
+    assert_eq!(ready_plan_of(&cluster).helpers, [helper]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_spread_model_moves_back_to_a_preferred_gpu() {
+    let cluster = cluster(CID, 16, &[8, 8]);
+    let [plain, favourite] = [cluster.helpers[0], cluster.helpers[1]];
+    // Two slices: this device and one helper, so both plans use one helper.
+    cluster
+        .node_config
+        .update(|cfg| {
+            cfg.cluster_slice_overrides.insert(CID.to_string(), 2);
+            Ok(())
+        })
+        .unwrap();
+    cluster.handle.set_spread_mode(ClusterSpreadMode::Spread);
+    cluster
+        .handle
+        .set_gpu_order(vec![favourite.to_string(), plain.to_string()]);
+    cluster.transport.set(favourite, Behavior::Refuse);
+    cluster.poll().await;
+    cluster.poll().await;
+    assert_eq!(ready_plan_of(&cluster).helpers, [plain]);
+
+    cluster.handle.report_used(CID);
+    cluster.transport.set(
+        favourite,
+        Behavior::Offer {
+            slices: 8,
+            serving: true,
+        },
+    );
+    cluster.poll().await;
+    cluster.poll().await;
+    assert_eq!(ready_plan_of(&cluster).helpers, [plain], "still in use");
+    tokio::time::advance(IDLE_REPACK_AFTER + Duration::from_secs(1)).await;
+    cluster.poll().await;
+    let settled = ready_plan_of(&cluster);
+    assert_eq!(settled.helpers, [favourite]);
+
+    // And stays there.
+    tokio::time::advance(IDLE_REPACK_AFTER + Duration::from_secs(1)).await;
+    cluster.poll().await;
+    assert_eq!(ready_plan_of(&cluster).fingerprint(), settled.fingerprint());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_long_generation_is_never_repacked_as_idle() {
     let cluster = cluster(CID, 3, &[3, 3, 16]);
     let big = cluster.helpers[2];

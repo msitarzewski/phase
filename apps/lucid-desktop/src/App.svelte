@@ -53,7 +53,7 @@
     type StarterModelItem,
     type StarterModelsStatus,
   } from "./lib/api";
-  import { moveGpu, orderGpus, THIS_DEVICE } from "./lib/gpuOrder";
+  import { helpersToSave, moveGpu, orderGpus, THIS_DEVICE } from "./lib/gpuOrder";
   import {
     connectionPathLabel,
     enrollmentLabel,
@@ -322,7 +322,10 @@
         (peerMetadataFor(a.peer_id)?.usable_bytes ?? 0);
       return room || a.peer_id.localeCompare(b.peer_id);
     });
-    const order = orderGpus([...map.keys()], clusterGpuOrder);
+    const order = orderGpus(
+      automatic.map((peer) => peer.peer_id),
+      clusterGpuOrder,
+    );
     return clusterGpuOrder.length === 0
       ? automatic
       : automatic.sort((a, b) => order.indexOf(a.peer_id) - order.indexOf(b.peer_id));
@@ -333,6 +336,15 @@
         clusterHelperCandidates.map((peer) => peer.peer_id),
         clusterGpuOrder,
       ),
+  );
+  /** The chosen helpers, in the order a manual tensor split counts them. */
+  let splitHelpers = $derived(
+    helpersToSave(
+      clusterHelperCandidates
+        .map((peer) => peer.peer_id)
+        .filter((id) => Boolean(clusterSelectedPeers[id])),
+      clusterStatus?.cluster_rpc_peers ?? [],
+    ),
   );
   /** The devices that take part, in fill order (for the numbers in the list). */
   let activeGpuOrder = $derived(
@@ -3398,9 +3410,7 @@
     try {
       busy = true;
       clusterError = null;
-      const peers = clusterHelperCandidates
-        .map((p) => p.peer_id)
-        .filter((id) => Boolean(clusterSelectedPeers[id]));
+      const peers = splitHelpers;
       const split =
         !clusterAutoSplit && peers.length > 0 && clusterSplitDraft.trim().length > 0
           ? clusterSplitDraft.trim()
@@ -6743,7 +6753,7 @@
                 {#if clusterAutoSplit}
                   Manual tensor split override (turn off Auto-Split above to edit)
                 {:else}
-                  Manual tensor split override (overrides Auto-Split — helpers in order, then this device, e.g. 10,10,80)
+                  Manual tensor split override (overrides Auto-Split — {splitHelpers.map(gpuName).join(", ") || "helpers"}, then this device, e.g. 10,10,80)
                 {/if}
               </label>
               <input

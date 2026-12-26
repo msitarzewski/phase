@@ -4994,32 +4994,6 @@ async fn handle_control_settings(
         || node_cfg.cluster_auto_split != prev_cfg.cluster_auto_split
         || node_cfg.cluster_enabled != prev_cfg.cluster_enabled;
 
-    if let Some(quorum) = state.router.cluster_quorum() {
-        if node_cfg.cluster_spread_mode != prev_cfg.cluster_spread_mode {
-            quorum.set_spread_mode(node_cfg.cluster_spread_mode);
-        }
-        if node_cfg.cluster_pause_on_relayed != prev_cfg.cluster_pause_on_relayed {
-            quorum.set_pause_on_relayed(node_cfg.cluster_pause_on_relayed);
-        }
-        if node_cfg.cluster_exclude_local != prev_cfg.cluster_exclude_local {
-            quorum.set_exclude_local(node_cfg.cluster_exclude_local);
-        }
-        if node_cfg.cluster_gpu_order != prev_cfg.cluster_gpu_order {
-            quorum.set_gpu_order(node_cfg.cluster_gpu_order.clone());
-        }
-    }
-
-    if !rpc_config_changed
-        && (node_cfg.cluster_helper_budget_bytes != prev_cfg.cluster_helper_budget_bytes
-            || node_cfg.cluster_slice_overrides != prev_cfg.cluster_slice_overrides)
-    {
-        if let Some(quorum) = state.router.cluster_quorum().cloned() {
-            tokio::spawn(async move {
-                quorum.rebalance(std::time::Duration::from_secs(5)).await;
-            });
-        }
-    }
-
     let pol_cfg = match state.policy.update_config(|pol| {
         if let Some(enabled) = req.providing_enabled {
             pol.serve_models = if enabled {
@@ -5126,6 +5100,33 @@ async fn handle_control_settings(
             );
         }
     };
+    // Only now that both files are saved: a rolled-back change must not stay
+    // in effect here.
+    if let Some(quorum) = state.router.cluster_quorum() {
+        if node_cfg.cluster_spread_mode != prev_cfg.cluster_spread_mode {
+            quorum.set_spread_mode(node_cfg.cluster_spread_mode);
+        }
+        if node_cfg.cluster_pause_on_relayed != prev_cfg.cluster_pause_on_relayed {
+            quorum.set_pause_on_relayed(node_cfg.cluster_pause_on_relayed);
+        }
+        if node_cfg.cluster_exclude_local != prev_cfg.cluster_exclude_local {
+            quorum.set_exclude_local(node_cfg.cluster_exclude_local);
+        }
+        if node_cfg.cluster_gpu_order != prev_cfg.cluster_gpu_order {
+            quorum.set_gpu_order(node_cfg.cluster_gpu_order.clone());
+        }
+    }
+
+    if !rpc_config_changed
+        && (node_cfg.cluster_helper_budget_bytes != prev_cfg.cluster_helper_budget_bytes
+            || node_cfg.cluster_slice_overrides != prev_cfg.cluster_slice_overrides)
+    {
+        if let Some(quorum) = state.router.cluster_quorum().cloned() {
+            tokio::spawn(async move {
+                quorum.rebalance(std::time::Duration::from_secs(5)).await;
+            });
+        }
+    }
     // Stop before clearing the peer catalog, under the same mutation guard,
     // so an immediate disable/re-enable is a fresh identity and stale network
     // work from the old generation cannot refill the catalog after revocation.

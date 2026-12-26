@@ -3599,6 +3599,62 @@ async fn cluster_summary_query_skips_disk_model_scan_and_returns_immediately() {
 }
 
 #[tokio::test]
+async fn settings_that_could_not_be_saved_leave_the_running_plan_alone() {
+    use crate::cluster::quorum::{test_support::cluster, SpawnPlan};
+
+    let cid = crate::registry::ModelCid([42; 32]).to_hex();
+    // About 9 slices: 6 fit here, so the first helper in the order is used.
+    let cluster = cluster(&cid, 6, &[4, 4]);
+    let quorum = cluster.handle.clone();
+    let (app, temp) = test_app_with(
+        |_| None,
+        "llama.cpp",
+        None,
+        move |router| router.with_cluster_quorum(quorum),
+    )
+    .await;
+    let token = std::fs::read_to_string(temp.path().join("control.token")).unwrap();
+    cluster.poll().await;
+    cluster.poll().await;
+    let planned = || {
+        let SpawnPlan::Ready(plan) = cluster.handle.spawn_plan(&cid) else {
+            panic!("ready");
+        };
+        plan.helpers
+    };
+    let before = planned();
+    let other = *cluster
+        .helpers
+        .iter()
+        .find(|peer| !before.contains(peer))
+        .unwrap();
+    let save = || {
+        send_with_bearer(
+            &app,
+            Method::POST,
+            "/api/lucid/settings",
+            Some(token.as_str()),
+            Some(serde_json::json!({
+                "cluster_gpu_order": ["local", other.to_string()]
+            })),
+        )
+    };
+
+    // node.toml saves, policy.toml cannot: the change is taken back.
+    let policy_path = temp.path().join("policy.toml");
+    let _ = std::fs::remove_file(&policy_path);
+    std::fs::create_dir(&policy_path).unwrap();
+    assert_eq!(save().await.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(planned(), before);
+    cluster.poll().await;
+    assert_eq!(planned(), before);
+
+    std::fs::remove_dir(&policy_path).unwrap();
+    assert_eq!(save().await.status, StatusCode::OK);
+    assert_eq!(planned(), [other]);
+}
+
+#[tokio::test]
 async fn settings_and_pool_aware_models_expose_spread_mode_relayed_guard_and_fits_pool() {
     use crate::cluster::quorum::test_support::cluster;
 

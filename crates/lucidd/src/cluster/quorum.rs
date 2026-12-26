@@ -33,7 +33,10 @@
 //! - A helper joins while the model is ready: nothing moves mid-session.
 //!   The model is repacked only once no generation is running on it, it has
 //!   been idle for [`IDLE_REPACK_AFTER`] and the new plan needs fewer
-//!   helpers or uses a GPU the operator ordered ahead, or when the operator asks (`POST /api/lucid/cluster/rebalance`).
+//!   helpers or uses a GPU the operator ordered ahead, or when the operator
+//!   asks (`POST /api/lucid/cluster/rebalance`).
+//! - The operator changes the GPU order: a model follows once it is not
+//!   loading or generating.
 //!
 //! Public views carry labels (`Helper 1`), slice counts and backend names
 //! only: never PeerIds or addresses.
@@ -530,9 +533,13 @@ struct ModelEntry {
     loading: Option<[u8; 32]>,
     last_used: Instant,
     /// True once this model has actually been loaded or generated against since
-    /// startup; unused models can repack onto newly-online Spread LAN helpers
-    /// immediately instead of sitting on a boot-time local plan for 10 minutes.
+    /// startup; unused models can repack onto newly-online Spread LAN helpers or
+    /// GPUs ordered ahead immediately instead of sitting on a boot-time local
+    /// plan for 10 minutes.
     used: bool,
+    /// The GPU order changed while this model was loading or answering; its
+    /// plan follows once it is done.
+    reorder: bool,
     advertised: Option<bool>,
     /// A failed load no helper could be blamed for holds the model back.
     retry_after: Option<Instant>,
@@ -840,8 +847,8 @@ impl QuorumHandle {
         }
     }
 
-    /// Change the order GPUs are filled in without restarting the daemon,
-    /// immediately replanning all models.
+    /// Change the order GPUs are filled in without restarting the daemon.
+    /// Idle models are replanned immediately, busy ones when they finish.
     pub fn set_gpu_order(&self, order: Vec<String>) {
         let now = Instant::now();
         let now_ms = self.now_ms();
@@ -851,8 +858,11 @@ impl QuorumHandle {
                 false
             } else {
                 state.gpu_order = order;
+                for entry in state.models.values_mut() {
+                    entry.reorder = true;
+                }
                 let settings = self.shared.settings.clone();
-                reevaluate(&settings, &mut state, now, now_ms, true);
+                reevaluate(&settings, &mut state, now, now_ms, false);
                 true
             }
         };
@@ -1380,7 +1390,10 @@ fn reevaluate(
         );
         let next = match (&entry.active, entry.candidate.as_ref()) {
             (_, Err(_)) => None,
-            (None, Ok(plan)) => ready_plan(cid, plan),
+            (None, Ok(plan)) => {
+                entry.reorder = false;
+                ready_plan(cid, plan)
+            }
             (Some(active), Ok(plan)) => {
                 // Every helper still counts, its offer is live (and not paused
                 // on a relayed path), and it still offers at least the bytes
@@ -1399,9 +1412,7 @@ fn reevaluate(
                 // Never idle while a generation is still streaming.
                 let idle = !in_flight.contains_key(cid)
                     && now.duration_since(entry.last_used) >= IDLE_REPACK_AFTER;
-                let unused_spread_repack = !in_flight.contains_key(cid)
-                    && !entry.used
-                    && spread_mode == ClusterSpreadMode::Spread;
+                let unused = !in_flight.contains_key(cid) && !entry.used;
                 let candidate = ready_plan(cid, plan);
                 let fewer = candidate
                     .as_ref()
@@ -1410,16 +1421,21 @@ fn reevaluate(
                     && candidate
                         .as_ref()
                         .is_some_and(|next| next.helpers.len() > active.helpers.len());
-                let prefers_another = spread_mode == ClusterSpreadMode::LocalFirst
-                    && candidate
-                        .as_ref()
-                        .is_some_and(|next| uses_a_preferred_gpu(gpu_order, active, next));
+                let prefers_another = candidate
+                    .as_ref()
+                    .is_some_and(|next| uses_a_preferred_gpu(gpu_order, active, next));
+                let reorder = entry.reorder
+                    && candidate.is_some()
+                    && !in_flight.contains_key(cid)
+                    && entry.loading.is_none();
                 if !helpers_ok
                     || reshaped
                     || force
+                    || reorder
                     || (idle && (fewer || spread_gained_helpers || prefers_another))
-                    || (unused_spread_repack && spread_gained_helpers)
+                    || (unused && (spread_gained_helpers || prefers_another))
                 {
+                    entry.reorder = false;
                     candidate
                 } else {
                     Some(active.clone())
@@ -1857,6 +1873,7 @@ impl QuorumEngine {
                         loading: None,
                         last_used: polled_at,
                         used: false,
+                        reorder: false,
                         advertised: None,
                         retry_after: None,
                     },

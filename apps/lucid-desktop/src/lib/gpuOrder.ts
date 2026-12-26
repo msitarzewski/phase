@@ -13,6 +13,16 @@ export function orderGpus(helpers: string[], saved: string[]): string[] {
   return order.includes(THIS_DEVICE) ? order : [THIS_DEVICE, ...order];
 }
 
+/**
+ * The chosen helpers in the order to save them. A manual tensor split gives its
+ * weights to them by position, so those already saved keep their places however
+ * the list is sorted, and new ones go last.
+ */
+export function helpersToSave(chosen: string[], saved: string[]): string[] {
+  const kept = saved.filter((id) => chosen.includes(id));
+  return [...kept, ...chosen.filter((id) => !kept.includes(id))];
+}
+
 /** `order` with `id` moved to `index`, or `order` itself when nothing moves. */
 export function moveGpu(order: string[], id: string, index: number): string[] {
   const from = order.indexOf(id);

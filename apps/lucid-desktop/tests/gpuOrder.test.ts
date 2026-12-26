@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
-import { moveGpu, orderGpus, THIS_DEVICE } from "../src/lib/gpuOrder.ts";
+import { helpersToSave, moveGpu, orderGpus, THIS_DEVICE } from "../src/lib/gpuOrder.ts";
 
 describe("orderGpus", () => {
   test("puts this device first until the user places it", () => {
@@ -17,6 +17,16 @@ describe("orderGpus", () => {
       "laptop",
       "imac",
     ]);
+  });
+});
+
+describe("helpersToSave", () => {
+  test("keeps each saved helper's place, whatever order the list shows", () => {
+    // Weights 70,10,20 are for a, b and this device.
+    assert.deepEqual(helpersToSave(["b", "a"], ["a", "b"]), ["a", "b"]);
+    assert.deepEqual(helpersToSave(["new", "b", "a"], ["a", "b"]), ["a", "b", "new"]);
+    assert.deepEqual(helpersToSave(["c", "a"], ["a", "b", "c"]), ["a", "c"]);
+    assert.deepEqual(helpersToSave(["b", "a"], []), ["b", "a"]);
   });
 });
 
