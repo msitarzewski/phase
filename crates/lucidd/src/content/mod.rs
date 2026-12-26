@@ -1763,7 +1763,7 @@ async fn serve_blob(
         .await;
 }
 
-fn blob_frame(content_id: [u8; 32], kind: BlobStreamFrameKind) -> BlobStreamFrame {
+pub(crate) fn blob_frame(content_id: [u8; 32], kind: BlobStreamFrameKind) -> BlobStreamFrame {
     BlobStreamFrame {
         schema_version: BLOB_STREAM_SCHEMA_VERSION,
         content_id,
@@ -1771,7 +1771,7 @@ fn blob_frame(content_id: [u8; 32], kind: BlobStreamFrameKind) -> BlobStreamFram
     }
 }
 
-async fn send_rejection(
+pub(crate) async fn send_rejection(
     frames: &mpsc::Sender<BlobStreamFrame>,
     content_id: [u8; 32],
     reason: &str,

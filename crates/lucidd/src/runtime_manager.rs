@@ -1738,7 +1738,7 @@ async fn probe_local_lmstudio_running() -> bool {
 const GIB: u64 = 1024 * 1024 * 1024;
 const MIN_UNIFIED_CONTRIBUTE_BYTES: u64 = 12 * GIB;
 const MIN_VRAM_CONTRIBUTE_BYTES: u64 = 6 * GIB;
-const MIN_OS_DISK_RESERVE_BYTES: u64 = 20 * GIB;
+pub(crate) const MIN_OS_DISK_RESERVE_BYTES: u64 = 20 * GIB;
 const DEFAULT_RECOMMENDED_DISK_BYTES: u64 = 100 * GIB;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -3,6 +3,7 @@
 use super::*;
 use phase_manifest::ManifestBuilder;
 use phase_protocol::{ChatMessage, ChatRole, SignedReceipt};
+use sha2::{Digest as _, Sha256};
 
 /// A `LoadedModel` handle with no real child behind it. The kill switch and
 /// stop signal are inert unless a test drives them explicitly.
@@ -3371,4 +3372,514 @@ async fn retire_conflicting_rpc_models_pre_evicts_only_other_rpc_instances() {
         "unmanaged static RPC model must stay governed by max_loaded_models"
     );
     assert!(worker.inner.loaded_models.contains_key("model-incoming"));
+}
+
+/// Two nodes on one host: a coordinator that shares slices and a helper that
+/// hydrates from it, plus a model file with one indexed tensor per layer.
+struct SliceSharingPair {
+    dir: tempfile::TempDir,
+    _node_gate: tokio::sync::SemaphorePermit<'static>,
+    helper_net: Arc<phase_net::Discovery>,
+    helper_peer: phase_net::PeerId,
+    coordinator: NodeIdentity,
+    offload: rpc_peers::RpcPeerOffload,
+    context: SliceHydrationContext,
+    model_path: PathBuf,
+    model_cid: String,
+    tensors: Vec<crate::shard_plan::SliceTensorEntry>,
+    /// The source each manifest named, in the order the helper received them.
+    sources: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+}
+
+const SHARED_LAYERS: u32 = 4;
+
+impl SliceSharingPair {
+    async fn start() -> Self {
+        use crate::shard_worker::shard_rpc_test_support::*;
+
+        let node_gate = two_node_gate().await;
+        let dir = tempfile::tempdir().unwrap();
+        let coordinator = NodeIdentity::generate();
+        let helper = NodeIdentity::generate();
+        let coordinator_net = discovery_for(&coordinator);
+        let helper_net = discovery_for(&helper);
+        connect(&coordinator_net, &helper_net).await;
+        let helper_peer = *helper_net.local_peer_id();
+
+        // Layer tensors of uneven size, one right after the other.
+        let mut file = b"GGUF\x03\0\0\0".to_vec();
+        let mut tensors = Vec::new();
+        for layer in 0..SHARED_LAYERS {
+            let size = 200 * 1024 + 4099 * layer as usize;
+            let bytes: Vec<u8> = (0..size)
+                .map(|at| (at.wrapping_mul(31) ^ (layer as usize * 97) ^ (at >> 8)) as u8)
+                .collect();
+            tensors.push(crate::shard_plan::SliceTensorEntry {
+                name: format!("blk.{layer}.ffn_down.weight"),
+                layer,
+                offset: file.len() as u64,
+                size: size as u64,
+                sha256_hex: hex::encode(Sha256::digest(&bytes)),
+                fnv64_hex: None,
+            });
+            file.extend_from_slice(&bytes);
+        }
+        let model_cid = hex::encode(Sha256::digest(&file));
+        let model_path = dir.path().join("model.gguf");
+        std::fs::write(&model_path, &file).unwrap();
+        let cache_dir = dir.path().join("coordinator-cache");
+        std::fs::create_dir_all(cache_dir.join("slice-manifests")).unwrap();
+        std::fs::write(
+            cache_dir
+                .join("slice-manifests")
+                .join(format!("{model_cid}.json")),
+            serde_json::to_vec(&crate::shard_plan::CachedModelTensorIndex {
+                schema_version: crate::shard_plan::SLICE_HYDRATION_SCHEMA_VERSION,
+                model_cid_hex: model_cid.clone(),
+                file_size_bytes: file.len() as u64,
+                total_layers: SHARED_LAYERS,
+                tensors: tensors.clone(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        // This model has a known download address, which must go unused here.
+        record_verified_model_source_url(
+            &cache_dir,
+            &model_cid,
+            "https://huggingface.co/ggml-org/demo/resolve/deadbeef/demo.gguf",
+        );
+
+        let engine = Arc::new(
+            crate::shard_worker::ShardHydrationEngine::new(
+                helper_peer,
+                dir.path().join("helper-slices"),
+                dir.path().join("helper-rpc"),
+                None,
+                false,
+            )
+            .with_coordinator_pull(&helper_net),
+        );
+        let inner = crate::shard_worker::make_shard_hydrate_handler(
+            policy_enrolling(&[&coordinator]),
+            cluster_config(true),
+            engine,
+            crate::shard_worker::RpcWorkloadGate::default(),
+        );
+        let sources = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = sources.clone();
+        helper_net
+            .set_shard_hydrate_handler(Some(phase_net::ShardHydrateHandler::new(
+                move |peer, request| {
+                    if let Ok(crate::shard_worker::ShardHydrateControlRequest::Start {
+                        signed_manifest,
+                    }) = serde_json::from_slice(&request)
+                    {
+                        seen.lock()
+                            .unwrap()
+                            .push(signed_manifest.manifest.source_url);
+                    }
+                    let inner = inner.clone();
+                    async move { inner.respond(peer, request).await }
+                },
+            )))
+            .unwrap();
+
+        let offload = rpc_peers::RpcPeerOffload::new(
+            coordinator_net,
+            vec![helper_peer],
+            rpc_peers::RpcPeerTunnelConfig::default(),
+        )
+        .unwrap();
+        offload.serve_slices().unwrap();
+        Self {
+            context: SliceHydrationContext {
+                cache_dir,
+                node_config: cluster_config(true),
+                tor_mode: false,
+            },
+            dir,
+            _node_gate: node_gate,
+            helper_net,
+            helper_peer,
+            coordinator,
+            offload,
+            model_path,
+            model_cid,
+            tensors,
+            sources,
+        }
+    }
+
+    fn helper_slice(&self, tensor: &crate::shard_plan::SliceTensorEntry) -> PathBuf {
+        self.dir
+            .path()
+            .join("helper-slices")
+            .join(&tensor.sha256_hex)
+    }
+
+    /// Hydrate the helper for layers `1..3`, as a load with that plan does.
+    async fn hydrate(&self) -> Vec<String> {
+        let assignment = crate::shard_plan::DeviceSliceAssignment {
+            peer_id: Some(self.helper_peer.to_string()),
+            slices: 1,
+            layer_start: 1,
+            layer_end: 3,
+            layer_count: 2,
+            estimated_bytes: 0,
+            backend: "metal".into(),
+        };
+        let plan = crate::cluster::quorum::ActiveSlicePlan {
+            model_cid: self.model_cid.clone(),
+            plan: crate::shard_plan::SliceQuorumPlan {
+                model_cid: self.model_cid.clone(),
+                ctx_size: 4096,
+                kv_cache_q8: false,
+                required_slices: 2,
+                online_slices: 2,
+                slice_bytes: 0,
+                coordinator_overhead_bytes: 0,
+                local_slices: 1,
+                state: crate::shard_plan::QuorumState::Ready,
+                assignments: vec![assignment],
+                tensor_split_weights: vec![2, 2],
+                plan_fingerprint: [0; 32],
+            },
+            helpers: vec![self.helper_peer],
+        };
+        let (_cancel, cancel_rx) = watch::channel(false);
+        let hydrated = tokio::time::timeout(
+            Duration::from_secs(60),
+            hydrate_plan_helpers(
+                &self.context,
+                &self.coordinator,
+                &self.offload,
+                &self.model_path,
+                &self.model_cid,
+                &plan,
+                cancel_rx,
+            ),
+        )
+        .await
+        .expect("hydration settles")
+        .unwrap();
+        let mut digests: Vec<String> = hydrated
+            .get(&self.helper_peer)
+            .map(|digests| digests.iter().map(hex::encode).collect())
+            .unwrap_or_default();
+        digests.sort_unstable();
+        digests
+    }
+
+    /// Ask the coordinator for a byte range of the model, as the helper.
+    async fn request(&self, start: u64, end: u64) -> anyhow::Result<phase_net::BlobStreamFrame> {
+        let now = u64::try_from(
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis(),
+        )?;
+        let mut stream = self
+            .helper_net
+            .open_blob_stream(
+                *self.offload.discovery().local_peer_id(),
+                phase_net::BlobStreamRequest {
+                    schema_version: phase_net::BLOB_STREAM_SCHEMA_VERSION,
+                    content_id: hex::decode(&self.model_cid)?.try_into().unwrap(),
+                    offset: start,
+                    deadline_unix_ms: now + 10_000,
+                    idle_timeout_ms: 5_000,
+                    metadata: rpc_peers::slice_request_metadata(end - start),
+                },
+            )
+            .await?;
+        stream.next_frame().await
+    }
+
+    fn whole(&self, layer: usize) -> (u64, u64) {
+        let tensor = &self.tensors[layer];
+        (tensor.offset, tensor.offset + tensor.size)
+    }
+}
+
+fn refused(reply: anyhow::Result<phase_net::BlobStreamFrame>) -> bool {
+    match reply {
+        Ok(frame) => matches!(frame.kind, phase_net::BlobStreamFrameKind::Rejected { .. }),
+        // With nothing shared, the stream is dropped before it is read.
+        Err(_) => true,
+    }
+}
+
+#[tokio::test]
+async fn helpers_on_this_network_get_their_slices_from_the_coordinator() {
+    let pair = SliceSharingPair::start().await;
+    let digests = pair.hydrate().await;
+
+    // Exactly the helper's layers arrived, intact, and are kept for next time.
+    let mut expected: Vec<String> = pair.tensors[1..3]
+        .iter()
+        .map(|tensor| tensor.sha256_hex.clone())
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(digests, expected);
+    for tensor in &pair.tensors[1..3] {
+        let bytes = std::fs::read(pair.helper_slice(tensor)).unwrap();
+        assert_eq!(hex::encode(Sha256::digest(&bytes)), tensor.sha256_hex);
+    }
+    assert!(!pair.helper_slice(&pair.tensors[0]).exists());
+    assert!(!pair.helper_slice(&pair.tensors[3]).exists());
+
+    // The helper was given no internet source, though one is on record.
+    assert_eq!(*pair.sources.lock().unwrap(), vec![None]);
+    let sent = pair.offload.traffic_tracker().snapshot()[0].tx_bytes;
+    let slices: u64 = pair.tensors[1..3].iter().map(|tensor| tensor.size).sum();
+    assert!(sent >= slices, "sent {sent} of {slices} bytes");
+
+    // Permission ends with the preparation, and the next load sends nothing.
+    let (start, end) = pair.whole(1);
+    assert!(refused(pair.request(start, end).await));
+    assert_eq!(pair.hydrate().await, expected);
+    assert_eq!(
+        pair.offload.traffic_tracker().snapshot()[0].tx_bytes,
+        sent,
+        "cached slices are not sent again"
+    );
+}
+
+/// A helper from before slices came from the coordinator can only download.
+/// This one also loses a slice before the load starts.
+#[tokio::test]
+async fn an_older_helper_gets_the_download_address_and_a_lost_slice_is_not_counted() {
+    use crate::shard_worker::{ShardHydrateControlRequest, ShardHydrateControlResponse};
+
+    let pair = SliceSharingPair::start().await;
+    let sources = pair.sources.clone();
+    let saved = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let on_disk = saved.clone();
+    let reply = |state: &str, ready: Vec<String>, error: Option<&str>| {
+        let reply = ShardHydrateControlResponse {
+            model_cid_hex: String::new(),
+            state: state.into(),
+            ready_tensors: ready.len() as u32,
+            total_tensors: 2,
+            ready_bytes: 0,
+            total_bytes: 0,
+            bytes_per_sec: 0,
+            ready_sha256s: ready,
+            error: error.map(str::to_string),
+            received_bytes: 0,
+        };
+        phase_net::ShardHydrateReply::Ok(serde_json::to_vec(&reply).unwrap())
+    };
+    pair.helper_net
+        .set_shard_hydrate_handler(Some(phase_net::ShardHydrateHandler::new(
+            move |_, request| {
+                let answer = match serde_json::from_slice(&request).unwrap() {
+                    ShardHydrateControlRequest::Start { signed_manifest } => {
+                        let manifest = signed_manifest.manifest;
+                        sources.lock().unwrap().push(manifest.source_url.clone());
+                        if manifest.source_url.is_some() {
+                            let ready: Vec<String> = manifest
+                                .tensors
+                                .into_iter()
+                                .map(|tensor| tensor.sha256_hex)
+                                .collect();
+                            *on_disk.lock().unwrap() = ready[1..].to_vec();
+                            reply("ready", ready, None)
+                        } else {
+                            let why = crate::shard_worker::NO_SLICE_SOURCE;
+                            reply("partial", Vec::new(), Some(why))
+                        }
+                    }
+                    _ => reply("ready", on_disk.lock().unwrap().clone(), None),
+                };
+                async move { answer }
+            },
+        )))
+        .unwrap();
+    let ready = pair.hydrate().await;
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready, *saved.lock().unwrap());
+    let sources = pair.sources.lock().unwrap().clone();
+    assert_eq!(sources.len(), 2);
+    assert_eq!(sources[0], None);
+    assert!(sources[1]
+        .as_deref()
+        .unwrap()
+        .starts_with("https://huggingface.co/"));
+}
+
+#[tokio::test]
+async fn a_helper_can_read_only_the_slices_shared_with_it() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let pair = SliceSharingPair::start().await;
+    let model: [u8; 32] = hex::decode(&pair.model_cid).unwrap().try_into().unwrap();
+    let allowed = Arc::new(AtomicBool::new(true));
+    let still_allowed = allowed.clone();
+    let share = |peer, model| {
+        let still_allowed = still_allowed.clone();
+        pair.offload.share_slices(
+            peer,
+            model,
+            pair.model_path.clone(),
+            &pair.tensors[1..3],
+            move || still_allowed.load(Ordering::Acquire),
+        )
+    };
+    let (start, _) = pair.whole(1);
+    let (_, end) = pair.whole(2);
+
+    // Shares for another helper or another model grant this one nothing.
+    let other_helper = share(phase_net::PeerId::random(), model);
+    assert!(refused(pair.request(start, end).await));
+    let other_model = share(pair.helper_peer, [7; 32]);
+    assert!(refused(pair.request(start, end).await));
+    drop((other_helper, other_model));
+
+    let mine = share(pair.helper_peer, model);
+    assert_eq!(
+        pair.request(start, end).await.unwrap().kind,
+        phase_net::BlobStreamFrameKind::Accepted {
+            total_size: end,
+            offset: start,
+        }
+    );
+    // One byte outside the shared range on either side is refused.
+    assert!(refused(pair.request(start - 1, end).await));
+    assert!(refused(pair.request(start, end + 1).await));
+    let (first, first_end) = pair.whole(0);
+    assert!(refused(pair.request(first, first_end).await));
+
+    // Losing enrollment or cluster mode, or ending the load, closes it.
+    allowed.store(false, Ordering::Release);
+    assert!(refused(pair.request(start, end).await));
+    allowed.store(true, Ordering::Release);
+    assert!(!refused(pair.request(start, end).await));
+    drop(mine);
+    assert!(refused(pair.request(start, end).await));
+}
+
+#[tokio::test]
+async fn an_interrupted_or_corrupted_slice_transfer_never_reaches_the_cache() {
+    use phase_net::BlobStreamFrameKind::{Accepted, Chunk, Eof};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let pair = SliceSharingPair::start().await;
+    let file = Arc::new(std::fs::read(&pair.model_path).unwrap());
+    let coordinator_net = pair.offload.discovery();
+    let serve = |file: Arc<Vec<u8>>, cut_first: Option<usize>, requests: Arc<AtomicUsize>| {
+        phase_net::BlobTransferHandler::new(
+            |_| true,
+            |_, _| true,
+            Arc::new(move |_, request, frames| {
+                let file = file.clone();
+                let cut = cut_first.filter(|_| requests.fetch_add(1, Ordering::AcqRel) == 0);
+                Box::pin(async move {
+                    let tag = request.metadata.len() - 8;
+                    let len = u64::from_le_bytes(request.metadata[tag..].try_into().unwrap());
+                    let start = request.offset as usize;
+                    let end = start + len as usize;
+                    let id = request.content_id;
+                    let accepted = Accepted {
+                        total_size: end as u64,
+                        offset: start as u64,
+                    };
+                    let _ = frames.send(crate::content::blob_frame(id, accepted)).await;
+                    let stop = cut.map_or(end, |cut| start + cut);
+                    let mut at = start;
+                    while at < stop {
+                        let next = (at + phase_net::BLOB_STREAM_MAX_CHUNK_BYTES).min(stop);
+                        let chunk = Chunk {
+                            offset: at as u64,
+                            bytes: file[at..next].to_vec(),
+                        };
+                        let _ = frames.send(crate::content::blob_frame(id, chunk)).await;
+                        at = next;
+                    }
+                    if stop == end {
+                        let eof = Eof { offset: end as u64 };
+                        let _ = frames.send(crate::content::blob_frame(id, eof)).await;
+                    }
+                })
+            }),
+        )
+    };
+
+    // The second layer's bytes are wrong: only the first is accepted.
+    let mut corrupt = file.as_ref().clone();
+    corrupt[pair.tensors[2].offset as usize + 1000] ^= 1;
+    coordinator_net
+        .set_blob_transfer_handler(Some(serve(
+            Arc::new(corrupt),
+            None,
+            Arc::new(AtomicUsize::new(0)),
+        )))
+        .unwrap();
+    assert_eq!(
+        pair.hydrate().await,
+        vec![pair.tensors[1].sha256_hex.clone()]
+    );
+    assert!(!pair.helper_slice(&pair.tensors[2]).exists());
+
+    // A stream cut inside the second layer is picked up again from there.
+    std::fs::remove_file(pair.helper_slice(&pair.tensors[1])).unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let cut = pair.tensors[1].size as usize + 50_000;
+    coordinator_net
+        .set_blob_transfer_handler(Some(serve(file, Some(cut), requests.clone())))
+        .unwrap();
+    assert_eq!(pair.hydrate().await.len(), 2);
+    assert_eq!(requests.load(Ordering::Acquire), 2);
+    let staged = std::fs::read_dir(pair.dir.path().join("helper-slices"))
+        .unwrap()
+        .filter(|entry| {
+            let name = entry.as_ref().unwrap().file_name();
+            name.to_string_lossy().ends_with(".tmp")
+        })
+        .count();
+    assert_eq!(staged, 0, "no partial slice is left behind");
+}
+
+#[test]
+fn slice_spans_join_neighbours_and_respect_the_size_limit() {
+    let tensor = |offset: u64, size: u64| crate::shard_plan::SliceTensorEntry {
+        name: format!("t{offset}"),
+        layer: 0,
+        offset,
+        size,
+        sha256_hex: String::new(),
+        fnv64_hex: None,
+    };
+    const MIB: u64 = 1024 * 1024;
+    let ranges = |tensors: Vec<_>, max| {
+        rpc_peers::slice_spans(tensors, max)
+            .iter()
+            .map(|span| rpc_peers::span_range(span))
+            .collect::<Vec<_>>()
+    };
+    // Out of order, two that touch, one far away.
+    let tensors = vec![
+        tensor(20 * MIB, MIB),
+        tensor(0, 2 * MIB),
+        tensor(2 * MIB, 2 * MIB),
+    ];
+    assert_eq!(
+        ranges(tensors.clone(), u64::MAX),
+        vec![(0, 4 * MIB), (20 * MIB, 21 * MIB)]
+    );
+    assert_eq!(
+        ranges(tensors, 3 * MIB),
+        vec![(0, 2 * MIB), (2 * MIB, 4 * MIB), (20 * MIB, 21 * MIB)]
+    );
+    // A model aligned to 16 bytes can keep a tensor of another layer in the
+    // smallest gap, so no gap is ever part of a range.
+    assert_eq!(
+        ranges(vec![tensor(0, 102_400), tensor(102_416, 102_400)], u64::MAX),
+        vec![(0, 102_400), (102_416, 204_816)]
+    );
+    // A tensor over the limit still travels, alone.
+    assert_eq!(
+        ranges(vec![tensor(8, 9 * MIB)], MIB),
+        vec![(8, 9 * MIB + 8)]
+    );
 }

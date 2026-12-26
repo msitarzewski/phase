@@ -35,10 +35,11 @@ use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use phase_identity::NodeIdentity;
 use phase_net::{
-    CapacityOfferHandler, CapacityOfferReply, Discovery, PeerId, ShardHydrateHandler,
-    ShardHydrateReply, ShardRpcAdmission, ShardRpcHandler, ShardRpcLocalEndpoint,
-    ShardStageHandler, ShardStageRequest, ShardStageResponse, ShardStageResponseKind,
-    SHARD_STAGE_DEFAULT_IDLE_TIMEOUT_MS, SHARD_STAGE_MAX_PAYLOAD_BYTES, SHARD_STAGE_SCHEMA_VERSION,
+    BlobStreamFrameKind, BlobStreamRequest, CapacityOfferHandler, CapacityOfferReply, Discovery,
+    PeerId, ShardHydrateHandler, ShardHydrateReply, ShardRpcAdmission, ShardRpcHandler,
+    ShardRpcLocalEndpoint, ShardStageHandler, ShardStageRequest, ShardStageResponse,
+    ShardStageResponseKind, SHARD_STAGE_DEFAULT_IDLE_TIMEOUT_MS, SHARD_STAGE_MAX_PAYLOAD_BYTES,
+    SHARD_STAGE_SCHEMA_VERSION,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt as _;
@@ -823,6 +824,23 @@ pub fn make_opt_in_inbound_shard_rpc_dedup_handler_with_gate(
 const DEFAULT_SLICE_CACHE_BUDGET_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 /// Concurrent HTTP Range tensor downloads per hydration job.
 const HYDRATION_HTTP_CONCURRENCY: usize = 4;
+/// Streams a helper opens to its coordinator per hydration job. A node admits
+/// four streams per peer across all workloads, so this leaves room for chats.
+const COORDINATOR_PULL_STREAMS: usize = 2;
+/// Most bytes one of those streams carries, so an interruption costs little.
+const COORDINATOR_PULL_SPAN_BYTES: u64 = 512 * 1024 * 1024;
+/// Longest one such stream may take. Silence ends it much sooner.
+const COORDINATOR_PULL_DEADLINE: Duration = Duration::from_secs(45 * 60);
+/// Attempts in a row that may fetch nothing before the helper gives up.
+const COORDINATOR_PULL_IDLE_ATTEMPTS: u32 = 3;
+/// Why a helper with nowhere to fetch slices from stops. Helpers from before
+/// slices came from the coordinator say the same, and can only download.
+pub(crate) const NO_SLICE_SOURCE: &str =
+    "no trusted HTTPS source URL available for uncached slices";
+/// How long finished slices are kept for the coordinator after it last asked
+/// about them. It asks right before it loads the model, and a slice missing
+/// then fails that load.
+const SLICE_HANDOFF: Duration = Duration::from_secs(5 * 60);
 
 /// Enrolled control message sent over `/phase/shard-hydrate/1.0.0`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -854,6 +872,10 @@ pub struct ShardHydrateControlResponse {
     pub ready_sha256s: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Bytes received so far, unfinished tensors included. Shows that a large
+    /// tensor is still arriving; only `ready_*` counts what can be used.
+    #[serde(default)]
+    pub received_bytes: u64,
 }
 
 struct HydrationJobState {
@@ -864,17 +886,25 @@ struct HydrationJobState {
     total_bytes: u64,
     ready_bytes: u64,
     started_at: std::time::Instant,
-    downloaded_bytes: u64,
+    received_bytes: u64,
     ready_sha256s: std::collections::HashSet<String>,
     error: Option<String>,
     cancel_tx: Option<tokio::sync::watch::Sender<bool>>,
+    /// When the job ended, however it ended.
+    settled_at: Option<std::time::Instant>,
 }
 
 impl HydrationJobState {
+    /// Whether its coordinator may still be about to load these slices.
+    fn holds_slices(&self) -> bool {
+        self.settled_at
+            .is_none_or(|at| at.elapsed() < SLICE_HANDOFF)
+    }
+
     fn to_response(&self) -> ShardHydrateControlResponse {
         let elapsed_secs = self.started_at.elapsed().as_secs_f64();
-        let bytes_per_sec = if self.downloaded_bytes > 0 && elapsed_secs > 0.05 {
-            (self.downloaded_bytes as f64 / elapsed_secs) as u64
+        let bytes_per_sec = if self.received_bytes > 0 && elapsed_secs > 0.05 {
+            (self.received_bytes as f64 / elapsed_secs) as u64
         } else {
             0
         };
@@ -890,6 +920,7 @@ impl HydrationJobState {
             bytes_per_sec,
             ready_sha256s,
             error: self.error.clone(),
+            received_bytes: self.received_bytes,
         }
     }
 }
@@ -978,14 +1009,20 @@ fn ensure_slice_cache_v2(slice_cache_dir: &Path) -> Result<()> {
 }
 
 /// Helper-side engine that hydrates assigned layer tensors from local verified
-/// GGUFs or allowlisted HTTPS Range sources with fail-closed SHA-256 verification.
+/// GGUFs, the coordinator itself, or an allowlisted HTTPS Range source, with
+/// fail-closed SHA-256 verification. The coordinator decides between the last
+/// two: it names an HTTPS source only for helpers off its local network.
 pub struct ShardHydrationEngine {
     local_peer: PeerId,
+    /// Weak: the network handle owns the handler that owns this engine.
+    coordinator_pull: Option<std::sync::Weak<Discovery>>,
     slice_cache_dir: PathBuf,
     verified_models_dir: Option<PathBuf>,
     tor_mode: bool,
     next_job_id: std::sync::atomic::AtomicU64,
     jobs: Arc<std::sync::Mutex<std::collections::HashMap<(PeerId, String), HydrationJobState>>>,
+    /// One job writes at a time, so each sees the disk space the last one left.
+    writing: Arc<tokio::sync::Semaphore>,
 }
 
 impl ShardHydrationEngine {
@@ -1001,12 +1038,21 @@ impl ShardHydrationEngine {
         }
         Self {
             local_peer,
+            coordinator_pull: None,
             slice_cache_dir,
             verified_models_dir,
             tor_mode,
             next_job_id: std::sync::atomic::AtomicU64::new(1),
             jobs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            writing: Arc::new(tokio::sync::Semaphore::new(1)),
         }
+    }
+
+    /// Fetch slices from the coordinator over the existing peer connection
+    /// when it names no HTTPS source.
+    pub fn with_coordinator_pull(mut self, discovery: &Arc<Discovery>) -> Self {
+        self.coordinator_pull = Some(Arc::downgrade(discovery));
+        self
     }
 
     pub async fn handle_request(
@@ -1019,11 +1065,18 @@ impl ShardHydrationEngine {
             ShardHydrateControlRequest::Poll { model_cid_hex } => {
                 let cid = model_cid_hex.to_ascii_lowercase();
                 let key = (caller, cid.clone());
-                let jobs = self
+                let mut jobs = self
                     .jobs
                     .lock()
                     .map_err(|_| anyhow!("hydration state lock poisoned"))?;
-                if let Some(job) = jobs.get(&key) {
+                if let Some(job) = jobs.get_mut(&key) {
+                    if job.settled_at.is_some() {
+                        // The coordinator still wants them: name only what is
+                        // on disk now, and keep that for it again.
+                        job.ready_sha256s
+                            .retain(|sha| self.slice_cache_dir.join(sha).is_file());
+                        job.settled_at = Some(std::time::Instant::now());
+                    }
                     Ok(job.to_response())
                 } else {
                     Ok(ShardHydrateControlResponse {
@@ -1036,6 +1089,7 @@ impl ShardHydrationEngine {
                         bytes_per_sec: 0,
                         ready_sha256s: Vec::new(),
                         error: None,
+                        received_bytes: 0,
                     })
                 }
             }
@@ -1052,6 +1106,7 @@ impl ShardHydrationEngine {
                     }
                     if job.state == "hydrating" {
                         job.state = "cancelled".to_string();
+                        job.settled_at = Some(std::time::Instant::now());
                     }
                     Ok(job.to_response())
                 } else {
@@ -1065,6 +1120,7 @@ impl ShardHydrationEngine {
                         bytes_per_sec: 0,
                         ready_sha256s: Vec::new(),
                         error: None,
+                        received_bytes: 0,
                     })
                 }
             }
@@ -1096,6 +1152,7 @@ impl ShardHydrationEngine {
                         error: Some(
                             "helper disk budget is 0 bytes; slice caching is disabled".to_string(),
                         ),
+                        received_bytes: 0,
                     });
                 }
                 if total_bytes > disk_budget_bytes {
@@ -1106,16 +1163,19 @@ impl ShardHydrationEngine {
 
                 ensure_slice_cache_v2(&self.slice_cache_dir)?;
 
+                // Held until the job is registered: eviction takes the same lock,
+                // so nothing counted as ready here can go before it is protected.
+                let mut jobs = self
+                    .jobs
+                    .lock()
+                    .map_err(|_| anyhow!("hydration state lock poisoned"))?;
+
                 // 1. Check what is already verified in local v2 slice-cache.
                 let mut ready_sha256s = std::collections::HashSet::new();
                 let mut ready_bytes = 0_u64;
                 let mut missing: Vec<SliceTensorEntry> = Vec::new();
                 for entry in &manifest.tensors {
-                    let slice_path = self.slice_cache_dir.join(&entry.sha256_hex);
-                    let cached_ok = std::fs::symlink_metadata(&slice_path).is_ok_and(|meta| {
-                        !meta.file_type().is_symlink() && meta.is_file() && meta.len() == entry.size
-                    });
-                    if cached_ok {
+                    if slice_is_cached(&self.slice_cache_dir, entry) {
                         ready_sha256s.insert(entry.sha256_hex.clone());
                         ready_bytes = ready_bytes.saturating_add(entry.size);
                     } else {
@@ -1142,30 +1202,31 @@ impl ShardHydrationEngine {
                             v
                         },
                         error: None,
+                        received_bytes: 0,
                     };
-                    if let Ok(mut jobs) = self.jobs.lock() {
-                        if let Some(prev) = jobs.get_mut(&job_key) {
-                            if let Some(tx) = prev.cancel_tx.take() {
-                                let _ = tx.send(true);
-                            }
+                    if let Some(prev) = jobs.get_mut(&job_key) {
+                        if let Some(tx) = prev.cancel_tx.take() {
+                            let _ = tx.send(true);
                         }
-                        jobs.insert(
-                            job_key,
-                            HydrationJobState {
-                                job_id,
-                                model_cid_hex: resp.model_cid_hex.clone(),
-                                state: resp.state.clone(),
-                                total_tensors,
-                                total_bytes,
-                                ready_bytes,
-                                started_at: std::time::Instant::now(),
-                                downloaded_bytes: 0,
-                                ready_sha256s: resp.ready_sha256s.iter().cloned().collect(),
-                                error: None,
-                                cancel_tx: None,
-                            },
-                        );
                     }
+                    let now = std::time::Instant::now();
+                    jobs.insert(
+                        job_key,
+                        HydrationJobState {
+                            job_id,
+                            model_cid_hex: resp.model_cid_hex.clone(),
+                            state: resp.state.clone(),
+                            total_tensors,
+                            total_bytes,
+                            ready_bytes,
+                            started_at: now,
+                            received_bytes: 0,
+                            ready_sha256s: resp.ready_sha256s.iter().cloned().collect(),
+                            error: None,
+                            cancel_tx: None,
+                            settled_at: Some(now),
+                        },
+                    );
                     return Ok(resp);
                 }
 
@@ -1175,10 +1236,6 @@ impl ShardHydrationEngine {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
                 let initial_resp = {
-                    let mut jobs = self
-                        .jobs
-                        .lock()
-                        .map_err(|_| anyhow!("hydration state lock poisoned"))?;
                     if let Some(prev) = jobs.get_mut(&job_key) {
                         if let Some(tx) = prev.cancel_tx.take() {
                             let _ = tx.send(true);
@@ -1192,15 +1249,17 @@ impl ShardHydrationEngine {
                         total_bytes,
                         ready_bytes,
                         started_at: std::time::Instant::now(),
-                        downloaded_bytes: 0,
+                        received_bytes: 0,
                         ready_sha256s,
                         error: None,
                         cancel_tx: Some(cancel_tx),
+                        settled_at: None,
                     };
                     let resp = job.to_response();
                     jobs.insert(job_key.clone(), job);
                     resp
                 };
+                drop(jobs);
 
                 let engine = Arc::clone(self);
                 let source_url = manifest.source_url.clone();
@@ -1241,12 +1300,33 @@ impl ShardHydrationEngine {
         mut cancel_rx: tokio::sync::watch::Receiver<bool>,
     ) {
         let model_cid = job_key.1.clone();
+        let _writing = tokio::select! {
+            _ = cancel_rx.wait_for(|cancelled| *cancelled) => {
+                self.mark_job_state(job_id, &job_key, "cancelled", None);
+                return;
+            }
+            permit = self.writing.clone().acquire_owned() => permit,
+        };
+        // The job before this one may have fetched some of the same slices.
+        missing.retain(|entry| {
+            let cached = slice_is_cached(&self.slice_cache_dir, entry);
+            if cached {
+                self.record_tensor_ready(job_id, &job_key, &entry.sha256_hex, entry.size);
+            }
+            !cached
+        });
+        // It also used disk space, so measure what is free again.
+        let disk_budget_bytes = disk_budget_bytes.min(slice_cache_budget(
+            u64::MAX,
+            slice_cache_total_bytes(&self.slice_cache_dir),
+            crate::starter_models::free_disk_bytes(&self.slice_cache_dir),
+        ));
         // Evict oldest unused slice-cache entries before pulling new bytes and
         // fail closed if eviction cannot make room within the operator's budget.
         let needed_bytes: u64 = missing.iter().map(|t| t.size).sum();
-        if let Err(err) = evict_slice_cache_lru(
-            &self.slice_cache_dir,
-            &keep_set,
+        if let Err(err) = self.make_room(
+            &job_key.0,
+            keep_set,
             disk_budget_bytes.saturating_sub(needed_bytes),
         ) {
             self.mark_job_state(
@@ -1292,7 +1372,6 @@ impl ShardHydrationEngine {
                             &job_key,
                             &entry.sha256_hex,
                             entry.size,
-                            false,
                         ),
                         _ => still_missing.push(entry),
                     }
@@ -1306,7 +1385,32 @@ impl ShardHydrationEngine {
             return;
         }
 
-        // 2. Direct HTTPS Range hydration (hard-blocked in Tor mode!).
+        // 2. The coordinator, over the connection this request came in on.
+        let coordinator = self
+            .coordinator_pull
+            .as_ref()
+            .filter(|_| source_url.is_none() && !self.tor_mode)
+            .and_then(std::sync::Weak::upgrade);
+        let coordinator = match coordinator {
+            Some(discovery) if discovery.is_on_local_network(&job_key.0).await => Some(discovery),
+            _ => None,
+        };
+        if let Some(discovery) = coordinator {
+            let failure = self
+                .pull_from_coordinator(&discovery, job_id, &job_key, missing, &mut cancel_rx)
+                .await;
+            if *cancel_rx.borrow() {
+                self.mark_job_state(job_id, &job_key, "cancelled", None);
+            } else if let Some(error) = failure {
+                tracing::warn!(model_cid = %model_cid, %error, "could not fetch every slice from the coordinator");
+                self.mark_job_state(job_id, &job_key, "partial", Some(error));
+            } else {
+                self.mark_job_state(job_id, &job_key, "ready", None);
+            }
+            return;
+        }
+
+        // 3. Direct HTTPS Range hydration (hard-blocked in Tor mode!).
         if self.tor_mode {
             self.mark_job_state(
                 job_id,
@@ -1321,7 +1425,7 @@ impl ShardHydrationEngine {
                 job_id,
                 &job_key,
                 "partial",
-                Some("no trusted HTTPS source URL available for uncached slices".to_string()),
+                Some(NO_SLICE_SOURCE.to_string()),
             );
             return;
         };
@@ -1380,9 +1484,10 @@ impl ShardHydrationEngine {
                     &entry,
                     &engine.slice_cache_dir,
                     cancel_clone,
+                    |bytes| engine.record_received(job_id, &key_clone, bytes),
                 )
                 .await?;
-                engine.record_tensor_ready(job_id, &key_clone, &entry.sha256_hex, entry.size, true);
+                engine.record_tensor_ready(job_id, &key_clone, &entry.sha256_hex, entry.size);
                 Ok::<(), anyhow::Error>(())
             });
         }
@@ -1417,13 +1522,179 @@ impl ShardHydrationEngine {
         }
     }
 
+    /// Evict the oldest slices down to `max_bytes`, sparing `keep` and what
+    /// other coordinators are about to load.
+    fn make_room(
+        &self,
+        caller: &PeerId,
+        mut keep: std::collections::HashSet<String>,
+        max_bytes: u64,
+    ) -> Result<u64> {
+        let jobs = self
+            .jobs
+            .lock()
+            .map_err(|_| anyhow!("hydration state lock poisoned"))?;
+        for ((owner, _), job) in jobs.iter() {
+            if owner != caller && job.holds_slices() {
+                keep.extend(job.ready_sha256s.iter().cloned());
+            }
+        }
+        evict_slice_cache_lru(&self.slice_cache_dir, &keep, max_bytes)
+    }
+
+    /// Fetch `missing` from the coordinator. Returns why anything is still
+    /// missing, or `None` when everything arrived and verified.
+    async fn pull_from_coordinator(
+        &self,
+        discovery: &Discovery,
+        job_id: u64,
+        job_key: &(PeerId, String),
+        mut missing: Vec<SliceTensorEntry>,
+        cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Option<String> {
+        use futures_util::StreamExt as _;
+
+        let mut idle_attempts = 0;
+        loop {
+            let before = missing.len();
+            let pulls = futures_util::stream::iter(crate::worker_llama::rpc_peers::slice_spans(
+                missing,
+                COORDINATOR_PULL_SPAN_BYTES,
+            ))
+            .map(|span| self.pull_span(discovery, job_id, job_key, span))
+            .buffer_unordered(COORDINATOR_PULL_STREAMS)
+            .collect::<Vec<_>>();
+            let results = tokio::select! {
+                // Dropping the transfers closes their streams.
+                _ = cancel_rx.wait_for(|cancelled| *cancelled) => return None,
+                results = pulls => results,
+            };
+            missing = Vec::new();
+            let mut error = None;
+            for (left, failure) in results {
+                missing.extend(left);
+                error = error.or(failure);
+            }
+            if missing.is_empty() {
+                return None;
+            }
+            idle_attempts = if missing.len() < before {
+                0
+            } else {
+                idle_attempts + 1
+            };
+            if idle_attempts >= COORDINATOR_PULL_IDLE_ATTEMPTS {
+                return Some(error.unwrap_or_else(|| "the coordinator sent no slices".to_string()));
+            }
+            tokio::select! {
+                _ = cancel_rx.wait_for(|cancelled| *cancelled) => return None,
+                () = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+        }
+    }
+
+    /// Fetch one run of tensors on one stream, saving each as it completes.
+    /// Returns the tensors that did not make it and why.
+    async fn pull_span(
+        &self,
+        discovery: &Discovery,
+        job_id: u64,
+        job_key: &(PeerId, String),
+        span: Vec<SliceTensorEntry>,
+    ) -> (Vec<SliceTensorEntry>, Option<String>) {
+        let mut done = 0;
+        let result = self
+            .stream_span(discovery, job_id, job_key, &span, &mut done)
+            .await;
+        match result {
+            Ok(()) => (Vec::new(), None),
+            Err(error) => (span[done..].to_vec(), Some(format!("{error:#}"))),
+        }
+    }
+
+    async fn stream_span(
+        &self,
+        discovery: &Discovery,
+        job_id: u64,
+        job_key: &(PeerId, String),
+        span: &[SliceTensorEntry],
+        done: &mut usize,
+    ) -> Result<()> {
+        let (coordinator, model_cid) = job_key;
+        if !discovery.is_on_local_network(coordinator).await {
+            bail!("the coordinator is no longer on this network");
+        }
+        let (start, end) = crate::worker_llama::rpc_peers::span_range(span);
+        let content_id: [u8; 32] = hex::decode(model_cid)?
+            .try_into()
+            .map_err(|_| anyhow!("model CID is not 32 bytes"))?;
+        let deadline_ms = u64::try_from(COORDINATOR_PULL_DEADLINE.as_millis())?;
+        let mut stream = discovery
+            .open_blob_stream(
+                *coordinator,
+                BlobStreamRequest {
+                    schema_version: phase_net::BLOB_STREAM_SCHEMA_VERSION,
+                    content_id,
+                    offset: start,
+                    deadline_unix_ms: unix_time_ms().saturating_add(deadline_ms),
+                    idle_timeout_ms: phase_net::BLOB_STREAM_DEFAULT_IDLE_TIMEOUT_MS,
+                    metadata: crate::worker_llama::rpc_peers::slice_request_metadata(end - start),
+                },
+            )
+            .await?;
+        match stream.next_frame().await?.kind {
+            BlobStreamFrameKind::Accepted { total_size, .. } if total_size == end => {}
+            BlobStreamFrameKind::Rejected { reason } => {
+                bail!("the coordinator refused to send slices: {reason}")
+            }
+            _ => bail!("the coordinator offered a different byte range"),
+        }
+
+        // `chunk[at..]` is received but not yet used; it starts at `cursor`.
+        let mut cursor = start;
+        let mut chunk: Vec<u8> = Vec::new();
+        let mut at = 0;
+        for entry in span {
+            if entry.offset < cursor {
+                bail!("slice {} overlaps the one before it", entry.name);
+            }
+            let mut slice = IncomingSlice::create(&self.slice_cache_dir, entry).await?;
+            while slice.remaining > 0 {
+                if at == chunk.len() {
+                    let BlobStreamFrameKind::Chunk { bytes, .. } = stream.next_frame().await?.kind
+                    else {
+                        bail!("the coordinator ended slice {} early", entry.name);
+                    };
+                    self.record_received(job_id, job_key, bytes.len());
+                    chunk = bytes;
+                    at = 0;
+                }
+                let available = chunk.len() - at;
+                let skip = usize::try_from(entry.offset.saturating_sub(cursor))
+                    .unwrap_or(available)
+                    .min(available);
+                let take = usize::try_from(slice.remaining)
+                    .unwrap_or(available)
+                    .min(available - skip);
+                slice.write(&chunk[at + skip..at + skip + take]).await?;
+                at += skip + take;
+                cursor += (skip + take) as u64;
+            }
+            slice.finish(entry).await?;
+            self.record_tensor_ready(job_id, job_key, &entry.sha256_hex, entry.size);
+            *done += 1;
+        }
+        // Everything is saved; reading `Eof` only closes the stream cleanly.
+        let _ = stream.next_frame().await;
+        Ok(())
+    }
+
     fn record_tensor_ready(
         &self,
         job_id: u64,
         job_key: &(PeerId, String),
         sha256_hex: &str,
         size: u64,
-        downloaded: bool,
     ) {
         if let Ok(mut jobs) = self.jobs.lock() {
             if let Some(job) = jobs.get_mut(job_key) {
@@ -1432,10 +1703,15 @@ impl ShardHydrationEngine {
                 }
                 if job.ready_sha256s.insert(sha256_hex.to_string()) {
                     job.ready_bytes = job.ready_bytes.saturating_add(size);
-                    if downloaded {
-                        job.downloaded_bytes = job.downloaded_bytes.saturating_add(size);
-                    }
                 }
+            }
+        }
+    }
+
+    fn record_received(&self, job_id: u64, job_key: &(PeerId, String), bytes: usize) {
+        if let Ok(mut jobs) = self.jobs.lock() {
+            if let Some(job) = jobs.get_mut(job_key).filter(|job| job.job_id == job_id) {
+                job.received_bytes = job.received_bytes.saturating_add(bytes as u64);
             }
         }
     }
@@ -1456,10 +1732,90 @@ impl ShardHydrationEngine {
                 job.error = error;
                 if state != "hydrating" {
                     job.cancel_tx = None;
+                    job.settled_at = Some(std::time::Instant::now());
                 }
             }
         }
     }
+}
+
+/// A slice being received: staged beside the cache, and moved into it only
+/// after its SHA-256 matches.
+struct IncomingSlice {
+    staging: TempFileGuard,
+    staged_at: PathBuf,
+    destination: PathBuf,
+    file: tokio::fs::File,
+    sha: Sha256,
+    remaining: u64,
+}
+
+impl IncomingSlice {
+    async fn create(slice_cache_dir: &Path, entry: &SliceTensorEntry) -> Result<Self> {
+        let staged_at = slice_cache_dir.join(format!(
+            ".{}.{}.{}.tmp",
+            entry.sha256_hex,
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let staging = TempFileGuard::new(staged_at.clone());
+        let file = tokio::fs::File::create(&staged_at).await?;
+        Ok(Self {
+            staging,
+            staged_at,
+            destination: slice_cache_dir.join(&entry.sha256_hex),
+            file,
+            sha: Sha256::new(),
+            remaining: entry.size,
+        })
+    }
+
+    async fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        self.sha.update(bytes);
+        self.file.write_all(bytes).await?;
+        self.remaining = self
+            .remaining
+            .checked_sub(bytes.len() as u64)
+            .context("slice received more bytes than expected")?;
+        Ok(())
+    }
+
+    async fn finish(mut self, entry: &SliceTensorEntry) -> Result<()> {
+        self.file.flush().await?;
+        drop(self.file);
+        if self.remaining != 0 || hex::encode(self.sha.finalize()) != entry.sha256_hex {
+            bail!("SHA-256 verification failed for slice {}", entry.name);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ =
+                std::fs::set_permissions(&self.staged_at, std::fs::Permissions::from_mode(0o600));
+        }
+        tokio::fs::rename(&self.staged_at, &self.destination).await?;
+        self.staging.defuse();
+        Ok(())
+    }
+}
+
+/// The operator's `budget` for saved slices, lowered so they never use the disk
+/// space this computer needs for itself. Slices already saved count as room,
+/// because older ones are replaced first. `free_disk` is 0 when unknown.
+fn slice_cache_budget(budget: u64, saved: u64, free_disk: u64) -> u64 {
+    if free_disk == 0 {
+        return budget;
+    }
+    budget.min(
+        saved
+            .saturating_add(free_disk)
+            .saturating_sub(crate::runtime_manager::MIN_OS_DISK_RESERVE_BYTES),
+    )
+}
+
+fn slice_is_cached(slice_cache_dir: &Path, entry: &SliceTensorEntry) -> bool {
+    std::fs::symlink_metadata(slice_cache_dir.join(&entry.sha256_hex)).is_ok_and(|meta| {
+        !meta.file_type().is_symlink() && meta.is_file() && meta.len() == entry.size
+    })
 }
 
 fn slice_cache_total_bytes(slice_cache_dir: &Path) -> u64 {
@@ -1517,6 +1873,21 @@ pub fn make_shard_hydrate_handler(
                 .snapshot()
                 .disk_budget_bytes
                 .unwrap_or(DEFAULT_SLICE_CACHE_BUDGET_BYTES);
+            let budget = match &req {
+                ShardHydrateControlRequest::Start { .. } => {
+                    let dir = engine.slice_cache_dir.clone();
+                    tokio::task::spawn_blocking(move || {
+                        slice_cache_budget(
+                            budget,
+                            slice_cache_total_bytes(&dir),
+                            crate::starter_models::free_disk_bytes(&dir),
+                        )
+                    })
+                    .await
+                    .unwrap_or(0)
+                }
+                _ => budget,
+            };
             match engine.handle_request(caller, req, budget).await {
                 Ok(resp) => match serde_json::to_vec(&resp) {
                     Ok(bytes) => ShardHydrateReply::Ok(bytes),
@@ -1599,6 +1970,7 @@ async fn hydrate_tensor_from_https_range(
     entry: &SliceTensorEntry,
     slice_cache_dir: &Path,
     cancel_rx: tokio::sync::watch::Receiver<bool>,
+    on_received: impl Fn(usize),
 ) -> Result<()> {
     use futures_util::StreamExt as _;
 
@@ -1672,6 +2044,7 @@ async fn hydrate_tensor_from_https_range(
                 entry.name
             );
         }
+        on_received(chunk.len());
         sha.update(&chunk);
         out.write_all(&chunk).await?;
     }
@@ -5520,6 +5893,213 @@ mod capacity_offer_tests {
     }
 
     #[test]
+    fn saved_slices_leave_the_computer_its_free_disk_space() {
+        const GIB: u64 = 1 << 30;
+        // Plenty of room: the operator's budget decides.
+        assert_eq!(slice_cache_budget(64 * GIB, 0, 500 * GIB), 64 * GIB);
+        // A nearly full disk: 20 GiB stay free, whatever the budget says.
+        assert_eq!(slice_cache_budget(64 * GIB, 0, 34 * GIB), 14 * GIB);
+        // Filling the cache does not lower the limit any further.
+        assert_eq!(slice_cache_budget(64 * GIB, 14 * GIB, 20 * GIB), 14 * GIB);
+        // Below the reserve, saved slices give space back; then none are kept.
+        assert_eq!(slice_cache_budget(64 * GIB, 14 * GIB, 10 * GIB), 4 * GIB);
+        assert_eq!(slice_cache_budget(64 * GIB, 0, 10 * GIB), 0);
+        // A smaller budget still wins, and unknown free space changes nothing.
+        assert_eq!(slice_cache_budget(GIB, 0, 500 * GIB), GIB);
+        assert_eq!(slice_cache_budget(64 * GIB, 0, 0), 64 * GIB);
+    }
+
+    #[tokio::test]
+    async fn slices_another_coordinator_is_about_to_load_are_not_evicted() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(ShardHydrationEngine::new(
+            PeerId::random(),
+            dir.path().to_path_buf(),
+            dir.path().join("rpc"),
+            None,
+            false,
+        ));
+        let (first, second) = (PeerId::random(), PeerId::random());
+        let slice = "a".repeat(64);
+        let set_job = |settled_at| {
+            engine.jobs.lock().unwrap().insert(
+                (first, "model".into()),
+                HydrationJobState {
+                    job_id: 1,
+                    model_cid_hex: "model".into(),
+                    state: "ready".into(),
+                    total_tensors: 1,
+                    total_bytes: 4,
+                    ready_bytes: 4,
+                    started_at: std::time::Instant::now(),
+                    received_bytes: 0,
+                    ready_sha256s: [slice.clone()].into(),
+                    error: None,
+                    cancel_tx: None,
+                    settled_at,
+                },
+            );
+        };
+        let evicted_for = |caller: &PeerId| {
+            std::fs::write(dir.path().join(&slice), b"data").unwrap();
+            engine.make_room(caller, Default::default(), 0).unwrap() > 0
+        };
+        // Still being prepared, or ready a moment ago: only its own
+        // coordinator may replace it.
+        for settled_at in [None, Some(std::time::Instant::now())] {
+            set_job(settled_at);
+            assert!(!evicted_for(&second));
+            assert!(evicted_for(&first));
+        }
+        // Loaded long ago.
+        set_job(std::time::Instant::now().checked_sub(SLICE_HANDOFF));
+        assert!(evicted_for(&second));
+
+        // Long ago, but its coordinator still asks for it: kept again.
+        let poll = || {
+            let request = ShardHydrateControlRequest::Poll {
+                model_cid_hex: "model".into(),
+            };
+            engine.handle_request(first, request, 1 << 20)
+        };
+        set_job(std::time::Instant::now().checked_sub(SLICE_HANDOFF));
+        std::fs::write(dir.path().join(&slice), b"data").unwrap();
+        assert_eq!(poll().await.unwrap().ready_sha256s, vec![slice.clone()]);
+        assert!(!evicted_for(&second));
+        // What is gone from the disk is no longer promised.
+        std::fs::remove_file(dir.path().join(&slice)).unwrap();
+        assert!(poll().await.unwrap().ready_sha256s.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_waiting_job_reports_nothing_until_the_one_before_it_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let coordinator = NodeIdentity::generate();
+        let helper = PeerId::random();
+        let models = dir.path().join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        let bytes = vec![5_u8; 128 * 1024];
+        let model_cid = "e".repeat(64);
+        std::fs::write(models.join(format!("{model_cid}.gguf")), &bytes).unwrap();
+        let engine = Arc::new(ShardHydrationEngine::new(
+            helper,
+            dir.path().join("slices"),
+            dir.path().join("rpc"),
+            Some(models),
+            false,
+        ));
+        let manifest = crate::shard_plan::SliceHydrationManifest {
+            schema_version: crate::shard_plan::SLICE_HYDRATION_SCHEMA_VERSION,
+            model_cid_hex: model_cid.clone(),
+            coordinator_peer_id: peer_id_of(&coordinator).to_string(),
+            helper_peer_id: helper.to_string(),
+            source_url: None,
+            issued_at_ms: unix_time_ms(),
+            expires_at_ms: unix_time_ms() + 60_000,
+            tensors: vec![SliceTensorEntry {
+                name: "blk.0.ffn_gate.weight".into(),
+                layer: 0,
+                offset: 0,
+                size: bytes.len() as u64,
+                sha256_hex: hex::encode(Sha256::digest(&bytes)),
+                fnv64_hex: None,
+            }],
+        };
+        let signed =
+            crate::shard_plan::sign_slice_hydration_manifest(&coordinator, manifest).unwrap();
+        let ask = |request| engine.handle_request(peer_id_of(&coordinator), request, 1 << 20);
+        let poll = || ShardHydrateControlRequest::Poll {
+            model_cid_hex: model_cid.clone(),
+        };
+
+        let running = engine.writing.clone().acquire_owned().await.unwrap();
+        let start = ShardHydrateControlRequest::Start {
+            signed_manifest: signed,
+        };
+        assert_eq!(ask(start.clone()).await.unwrap().state, "hydrating");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let waiting = ask(poll()).await.unwrap();
+        assert_eq!(
+            (waiting.state.as_str(), waiting.ready_tensors),
+            ("hydrating", 0)
+        );
+
+        // Cancelling does not have to wait for its turn, and a new one does.
+        let cancel = ShardHydrateControlRequest::Cancel {
+            model_cid_hex: model_cid.clone(),
+        };
+        assert_eq!(ask(cancel).await.unwrap().state, "cancelled");
+        ask(start).await.unwrap();
+        drop(running);
+        for _ in 0..80 {
+            if ask(poll()).await.unwrap().state == "ready" {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the job never got its turn");
+    }
+
+    #[tokio::test]
+    async fn slices_are_pulled_only_from_a_coordinator_on_this_network() {
+        let _gate = two_node_gate().await;
+        let dir = tempfile::tempdir().unwrap();
+        let helper = NodeIdentity::generate();
+        let helper_net = discovery_for(&helper);
+        let coordinator = NodeIdentity::generate();
+        let engine = Arc::new(
+            ShardHydrationEngine::new(
+                peer_id_of(&helper),
+                dir.path().join("slices"),
+                dir.path().join("rpc"),
+                None,
+                false,
+            )
+            .with_coordinator_pull(&helper_net),
+        );
+        let model_cid = "d".repeat(64);
+        let manifest = crate::shard_plan::SliceHydrationManifest {
+            schema_version: crate::shard_plan::SLICE_HYDRATION_SCHEMA_VERSION,
+            model_cid_hex: model_cid.clone(),
+            coordinator_peer_id: peer_id_of(&coordinator).to_string(),
+            helper_peer_id: peer_id_of(&helper).to_string(),
+            source_url: None,
+            issued_at_ms: unix_time_ms(),
+            expires_at_ms: unix_time_ms() + 60_000,
+            tensors: vec![SliceTensorEntry {
+                name: "blk.0.ffn_gate.weight".into(),
+                layer: 0,
+                offset: 0,
+                size: 128 * 1024,
+                sha256_hex: "1".repeat(64),
+                fnv64_hex: None,
+            }],
+        };
+        let signed =
+            crate::shard_plan::sign_slice_hydration_manifest(&coordinator, manifest).unwrap();
+        let ask = |request| engine.handle_request(peer_id_of(&coordinator), request, 1 << 20);
+        ask(ShardHydrateControlRequest::Start {
+            signed_manifest: signed,
+        })
+        .await
+        .unwrap();
+        for _ in 0..80 {
+            let status = ask(ShardHydrateControlRequest::Poll {
+                model_cid_hex: model_cid.clone(),
+            })
+            .await
+            .unwrap();
+            if status.state != "hydrating" {
+                assert_eq!(status.state, "partial");
+                assert_eq!(status.error.as_deref(), Some(NO_SLICE_SOURCE));
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the job never settled");
+    }
+
+    #[test]
     fn slice_cache_lru_eviction_respects_budget_and_keep_set() {
         let dir = tempfile::tempdir().unwrap();
         let keep_digest = "a".repeat(64);
@@ -5823,10 +6403,11 @@ mod capacity_offer_tests {
                     total_bytes: 1024,
                     ready_bytes: 0,
                     started_at: std::time::Instant::now(),
-                    downloaded_bytes: 0,
+                    received_bytes: 0,
                     ready_sha256s: std::collections::HashSet::new(),
                     error: None,
                     cancel_tx: None,
+                    settled_at: None,
                 },
             );
         }

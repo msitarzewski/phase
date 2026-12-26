@@ -2633,6 +2633,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let policy = policy.clone();
                         move |peer| consumer.authorized_circle_peers(&policy).contains(peer)
                     });
+                    offload.serve_slices()?;
                     rpc_traffic_tracker = Some(offload.traffic_tracker());
                     Some(offload)
                 };
@@ -3256,13 +3257,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             node_config_store.clone(),
             source,
         ));
-        let hydration_engine = Arc::new(lucidd::shard_worker::ShardHydrationEngine::new(
-            *discovery.local_peer_id(),
-            lucidd::shard_worker::default_slice_cache_dir(),
-            lucidd::shard_worker::default_rpc_hash_cache_dir(),
-            content_storage.as_ref().map(|(v, _)| v.clone()),
-            tor_socks5_active,
-        ));
+        let hydration_engine = Arc::new(
+            lucidd::shard_worker::ShardHydrationEngine::new(
+                *discovery.local_peer_id(),
+                lucidd::shard_worker::default_slice_cache_dir(),
+                lucidd::shard_worker::default_rpc_hash_cache_dir(),
+                content_storage.as_ref().map(|(v, _)| v.clone()),
+                tor_socks5_active,
+            )
+            .with_coordinator_pull(&discovery),
+        );
         discovery.set_shard_hydrate_handler(Some(
             lucidd::shard_worker::make_shard_hydrate_handler(
                 policy.clone(),

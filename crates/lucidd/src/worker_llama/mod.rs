@@ -2200,6 +2200,10 @@ impl LlamaCppWorker {
     }
 }
 
+/// How long a helper may go without receiving anything before the load stops
+/// waiting for it. A transfer that keeps moving is never cut off.
+const HYDRATION_STALL_TIMEOUT: Duration = Duration::from_secs(180);
+
 /// Coordinator-side helper slice hydration before launching `llama-server`.
 /// Returns per-helper confirmed hydrated SHA-256 sets for `/phase/shard-rpc/2.0.0`.
 async fn hydrate_plan_helpers(
@@ -2252,8 +2256,30 @@ async fn hydrate_plan_helpers(
         }
     };
 
-    let source_url = resolve_model_hydration_source_url(ctx, model_cid_hex).await;
     let discovery = offload.discovery();
+    // Helpers on this network fetch their slices from here. An internet source
+    // is looked up, which itself contacts the model host, only for the rest.
+    let local_peers: std::collections::HashSet<phase_net::PeerId> =
+        match tokio::time::timeout(Duration::from_secs(5), discovery.reachability_snapshot()).await
+        {
+            Ok(Ok(snapshot)) => snapshot.local_network_peers.into_iter().collect(),
+            _ => std::collections::HashSet::new(),
+        };
+    let all_local = remote_assignments.iter().all(|assignment| {
+        assignment
+            .peer_id
+            .as_deref()
+            .and_then(|peer| peer.parse().ok())
+            .is_some_and(|peer| local_peers.contains(&peer))
+    });
+    let internet_source = if all_local {
+        None
+    } else {
+        resolve_model_hydration_source_url(ctx, model_cid_hex).await
+    };
+    let model_cid_bytes: Option<[u8; 32]> = hex::decode(model_cid_hex)
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok());
     let coord_peer_str = discovery.local_peer_id().to_string();
     let tracker = offload.traffic_tracker();
     let now_ms = SystemTime::now()
@@ -2269,13 +2295,14 @@ async fn hydrate_plan_helpers(
         let Ok(peer) = peer_str.parse::<phase_net::PeerId>() else {
             continue;
         };
+        let nearby = local_peers.contains(&peer);
         let manifest = match crate::shard_plan::build_slice_hydration_manifest(
             &index,
             &coord_peer_str,
             &peer_str,
             assignment.layer_start,
             assignment.layer_end,
-            source_url.clone(),
+            internet_source.clone().filter(|_| !nearby),
             now_ms,
         ) {
             Ok(m) => m,
@@ -2284,125 +2311,66 @@ async fn hydrate_plan_helpers(
                 continue;
             }
         };
-        let signed = match crate::shard_plan::sign_slice_hydration_manifest(identity, manifest) {
-            Ok(s) => s,
-            Err(err) => {
-                tracing::warn!(%peer, error = %err, "failed to sign slice hydration manifest");
-                continue;
-            }
-        };
+        // Only over this network: these transfers have no size limit.
+        let share = model_cid_bytes.filter(|_| nearby).map(|model| {
+            let offload = offload.clone();
+            let node_config = ctx.node_config.clone();
+            offload.clone().share_slices(
+                peer,
+                model,
+                model_path.to_path_buf(),
+                &manifest.tensors,
+                move || offload.peer_is_enrolled(&peer) && node_config.snapshot().cluster_enabled,
+            )
+        });
         let discovery = discovery.clone();
         let tracker = tracker.clone();
-        let cid = model_cid_hex.to_ascii_lowercase();
         let mut peer_cancel = cancel_rx.clone();
         let offload = offload.clone();
+        let identity = identity.clone();
+        let ctx = ctx.clone();
         tasks.spawn(async move {
+            let _share = share;
             if !offload.peer_is_enrolled(&peer) {
                 return (peer, None);
             }
-            let start_req = crate::shard_worker::ShardHydrateControlRequest::Start {
-                signed_manifest: signed,
-            };
-            let Ok(start_bytes) = serde_json::to_vec(&start_req) else {
+            let mut status = hydrate_helper(
+                &discovery,
+                &tracker,
+                &identity,
+                peer,
+                manifest.clone(),
+                &mut peer_cancel,
+            )
+            .await;
+            // A helper that cannot fetch from here downloads its slices instead.
+            let cannot_fetch = status
+                .as_ref()
+                .is_some_and(|s| s.error.as_deref() == Some(crate::shard_worker::NO_SLICE_SOURCE));
+            if nearby && cannot_fetch {
+                let source =
+                    resolve_model_hydration_source_url(&ctx, &manifest.model_cid_hex).await;
+                if source.is_some() {
+                    let download = crate::shard_plan::SliceHydrationManifest {
+                        source_url: source,
+                        ..manifest
+                    };
+                    status = hydrate_helper(
+                        &discovery,
+                        &tracker,
+                        &identity,
+                        peer,
+                        download,
+                        &mut peer_cancel,
+                    )
+                    .await
+                    .or(status);
+                }
+            }
+            let Some(status) = status else {
                 return (peer, None);
             };
-            let reply = tokio::select! {
-                () = async { let _ = peer_cancel.wait_for(|c| *c).await; } => return (peer, None),
-                res = discovery.request_shard_hydrate(peer, start_bytes) => res,
-            };
-            let mut status = match reply {
-                Ok(phase_net::ShardHydrateReply::Ok(bytes)) => {
-                    match serde_json::from_slice::<crate::shard_worker::ShardHydrateControlResponse>(&bytes) {
-                        Ok(s) => s,
-                        Err(_) => return (peer, None),
-                    }
-                }
-                Ok(phase_net::ShardHydrateReply::Refused(reason)) => {
-                    tracing::debug!(%peer, %reason, "helper refused slice hydration");
-                    return (peer, None);
-                }
-                Err(err) => {
-                    tracing::debug!(%peer, error = %err, "helper does not support /phase/shard-hydrate/1.0.0; using raw RPC");
-                    return (peer, None);
-                }
-            };
-            tracker.set_hydration(
-                peer,
-                Some(rpc_peers::HelperHydrationSnapshot {
-                    state: status.state.clone(),
-                    ready_tensors: status.ready_tensors,
-                    total_tensors: status.total_tensors,
-                    ready_bytes: status.ready_bytes,
-                    total_bytes: status.total_bytes,
-                    bytes_per_sec: status.bytes_per_sec,
-                    error: status.error.clone(),
-                }),
-            );
-            let deadline = Instant::now() + Duration::from_secs(600);
-            while status.state == "hydrating" && Instant::now() < deadline {
-                let cancelled = tokio::select! {
-                    () = async { let _ = peer_cancel.wait_for(|c| *c).await; } => true,
-                    () = tokio::time::sleep(Duration::from_millis(400)) => false,
-                };
-                if cancelled {
-                    let cancel_req = crate::shard_worker::ShardHydrateControlRequest::Cancel {
-                        model_cid_hex: cid.clone(),
-                    };
-                    if let Ok(bytes) = serde_json::to_vec(&cancel_req) {
-                        let _ = discovery.request_shard_hydrate(peer, bytes).await;
-                    }
-                    tracker.set_hydration(peer, None);
-                    return (peer, None);
-                }
-                let poll_req = crate::shard_worker::ShardHydrateControlRequest::Poll {
-                    model_cid_hex: cid.clone(),
-                };
-                let Ok(poll_bytes) = serde_json::to_vec(&poll_req) else {
-                    break;
-                };
-                match discovery.request_shard_hydrate(peer, poll_bytes).await {
-                    Ok(phase_net::ShardHydrateReply::Ok(bytes)) => {
-                        if let Ok(next) = serde_json::from_slice::<
-                            crate::shard_worker::ShardHydrateControlResponse,
-                        >(&bytes)
-                        {
-                            status = next;
-                            tracker.set_hydration(
-                                peer,
-                                Some(rpc_peers::HelperHydrationSnapshot {
-                                    state: status.state.clone(),
-                                    ready_tensors: status.ready_tensors,
-                                    total_tensors: status.total_tensors,
-                                    ready_bytes: status.ready_bytes,
-                                    total_bytes: status.total_bytes,
-                                    bytes_per_sec: status.bytes_per_sec,
-                                    error: status.error.clone(),
-                                }),
-                            );
-                        } else {
-                            break;
-                        }
-                    }
-                    _ => break,
-                }
-            }
-            let mut digests = std::collections::HashSet::with_capacity(status.ready_sha256s.len());
-            for hex_str in &status.ready_sha256s {
-                if let Ok(bytes) = hex::decode(hex_str) {
-                    if let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()) {
-                        digests.insert(arr);
-                    }
-                }
-            }
-            tracing::info!(
-                %peer,
-                state = %status.state,
-                ready_tensors = status.ready_tensors,
-                total_tensors = status.total_tensors,
-                ready_mb = status.ready_bytes / (1024 * 1024),
-                "helper slice hydration phase finished"
-            );
-            (peer, Some(Arc::new(digests)))
+            (peer, Some(Arc::new(ready_digests(&status))))
         });
     }
 
@@ -2421,7 +2389,166 @@ async fn hydrate_plan_helpers(
         }
     }
 
-    Ok(hydrated_map)
+    // The last helper may have finished long after the first. Ask each once more
+    // what it still has: that also makes it keep the slices until its tunnel
+    // opens. Without an answer, the tunnel sends everything.
+    let still_ready = futures_util::future::join_all(hydrated_map.keys().map(|peer| async {
+        let status = poll_hydration(&discovery, *peer, model_cid_hex).await;
+        (*peer, status.map(|status| ready_digests(&status)))
+    }));
+    let still_ready = tokio::select! {
+        _ = cancel_rx.wait_for(|c| *c) => {
+            tracker.clear_all_hydration();
+            return Err(WorkerError::Other(MODEL_LOAD_CANCELLED_MSG.to_string()));
+        }
+        still_ready = still_ready => still_ready,
+    };
+    Ok(still_ready
+        .into_iter()
+        .filter_map(|(peer, digests)| {
+            let digests = digests.filter(|digests| !digests.is_empty())?;
+            Some((peer, Arc::new(digests)))
+        })
+        .collect())
+}
+
+/// The slices a helper says it can replay.
+fn ready_digests(
+    status: &crate::shard_worker::ShardHydrateControlResponse,
+) -> std::collections::HashSet<[u8; 32]> {
+    status
+        .ready_sha256s
+        .iter()
+        .filter_map(|digest| hex::decode(digest).ok()?.try_into().ok())
+        .collect()
+}
+
+async fn poll_hydration(
+    discovery: &phase_net::Discovery,
+    peer: phase_net::PeerId,
+    model_cid_hex: &str,
+) -> Option<crate::shard_worker::ShardHydrateControlResponse> {
+    let request = crate::shard_worker::ShardHydrateControlRequest::Poll {
+        model_cid_hex: model_cid_hex.to_ascii_lowercase(),
+    };
+    let request = serde_json::to_vec(&request).ok()?;
+    match discovery.request_shard_hydrate(peer, request).await {
+        Ok(phase_net::ShardHydrateReply::Ok(bytes)) => serde_json::from_slice(&bytes).ok(),
+        _ => None,
+    }
+}
+
+/// Ask one helper to prepare the slices in `manifest`, and wait until it is done
+/// or stops making progress. `None` when it has nothing ready to use.
+async fn hydrate_helper(
+    discovery: &phase_net::Discovery,
+    tracker: &rpc_peers::RpcTrafficTracker,
+    identity: &NodeIdentity,
+    peer: phase_net::PeerId,
+    manifest: crate::shard_plan::SliceHydrationManifest,
+    cancel: &mut watch::Receiver<bool>,
+) -> Option<crate::shard_worker::ShardHydrateControlResponse> {
+    let cid = manifest.model_cid_hex.to_ascii_lowercase();
+    let signed = match crate::shard_plan::sign_slice_hydration_manifest(identity, manifest) {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::warn!(%peer, error = %err, "failed to sign slice hydration manifest");
+            return None;
+        }
+    };
+    let start_req = crate::shard_worker::ShardHydrateControlRequest::Start {
+        signed_manifest: signed,
+    };
+    let Ok(start_bytes) = serde_json::to_vec(&start_req) else {
+        return None;
+    };
+    let reply = tokio::select! {
+        () = async { let _ = cancel.wait_for(|c| *c).await; } => return None,
+        res = discovery.request_shard_hydrate(peer, start_bytes) => res,
+    };
+    let mut status = match reply {
+        Ok(phase_net::ShardHydrateReply::Ok(bytes)) => {
+            match serde_json::from_slice::<crate::shard_worker::ShardHydrateControlResponse>(&bytes)
+            {
+                Ok(s) => s,
+                Err(_) => return None,
+            }
+        }
+        Ok(phase_net::ShardHydrateReply::Refused(reason)) => {
+            tracing::debug!(%peer, %reason, "helper refused slice hydration");
+            return None;
+        }
+        Err(err) => {
+            tracing::debug!(%peer, error = %err, "helper does not support /phase/shard-hydrate/1.0.0; using raw RPC");
+            return None;
+        }
+    };
+    tracker.set_hydration(
+        peer,
+        Some(rpc_peers::HelperHydrationSnapshot {
+            state: status.state.clone(),
+            ready_tensors: status.ready_tensors,
+            total_tensors: status.total_tensors,
+            ready_bytes: status.ready_bytes,
+            total_bytes: status.total_bytes,
+            bytes_per_sec: status.bytes_per_sec,
+            error: status.error.clone(),
+        }),
+    );
+    let progress = |status: &crate::shard_worker::ShardHydrateControlResponse| {
+        (status.ready_bytes, status.received_bytes)
+    };
+    let mut last_progress = (progress(&status), Instant::now());
+    while status.state == "hydrating" {
+        let cancelled = tokio::select! {
+            () = async { let _ = cancel.wait_for(|c| *c).await; } => true,
+            () = tokio::time::sleep(Duration::from_millis(400)) => false,
+        };
+        if progress(&status) != last_progress.0 {
+            last_progress = (progress(&status), Instant::now());
+        }
+        let stalled = last_progress.1.elapsed() >= HYDRATION_STALL_TIMEOUT;
+        if cancelled || stalled {
+            let cancel_req = crate::shard_worker::ShardHydrateControlRequest::Cancel {
+                model_cid_hex: cid.clone(),
+            };
+            if let Ok(bytes) = serde_json::to_vec(&cancel_req) {
+                let _ = discovery.request_shard_hydrate(peer, bytes).await;
+            }
+            if stalled && !cancelled {
+                // Keep what arrived; the RPC tunnel sends the rest.
+                tracing::warn!(%peer, "helper slice hydration stopped making progress");
+                break;
+            }
+            tracker.set_hydration(peer, None);
+            return None;
+        }
+        let Some(next) = poll_hydration(discovery, peer, &cid).await else {
+            break;
+        };
+        status = next;
+        tracker.set_hydration(
+            peer,
+            Some(rpc_peers::HelperHydrationSnapshot {
+                state: status.state.clone(),
+                ready_tensors: status.ready_tensors,
+                total_tensors: status.total_tensors,
+                ready_bytes: status.ready_bytes,
+                total_bytes: status.total_bytes,
+                bytes_per_sec: status.bytes_per_sec,
+                error: status.error.clone(),
+            }),
+        );
+    }
+    tracing::info!(
+        %peer,
+        state = %status.state,
+        ready_tensors = status.ready_tensors,
+        total_tensors = status.total_tensors,
+        ready_mb = status.ready_bytes / (1024 * 1024),
+        "helper slice hydration phase finished"
+    );
+    Some(status)
 }
 
 async fn resolve_model_hydration_source_url(
