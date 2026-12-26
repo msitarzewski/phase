@@ -323,6 +323,46 @@ async fn a_helper_in_use_elsewhere_is_named_and_returns_when_it_is_free() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_busy_helper_that_goes_away_is_no_longer_shown_as_in_use() {
+    let cluster = cluster(CID, 3, &[4, 4]);
+    let busy = cluster.helpers[0];
+    let metadata = || cluster.handle.peer_metadata()[&busy.to_string()].clone();
+    cluster.transport.set(
+        busy,
+        Behavior::NamedOffer {
+            slices: 4,
+            device_name: "Studio",
+            hardware_summary: "RTX 5060 Ti",
+        },
+    );
+    cluster.poll().await;
+    cluster.transport.set(busy, Behavior::InUse);
+    cluster.poll().await;
+    assert_eq!(
+        metadata().refusal_reason.as_deref(),
+        Some(crate::shard_worker::SHARD_RPC_IN_USE)
+    );
+
+    cluster.transport.set(busy, Behavior::Fail);
+    cluster.poll().await;
+    assert_eq!(
+        cluster.handle.snapshot()[0].helpers[0].status,
+        HelperStatus::Stale
+    );
+    let gone = metadata();
+    assert_eq!((gone.status.as_str(), gone.refusal_reason), ("stale", None));
+    assert_eq!(gone.device_name.as_deref(), Some("Studio"));
+    assert_eq!(gone.hardware_summary.as_deref(), Some("RTX 5060 Ti"));
+
+    // Other refusals still say what to fix on that device.
+    cluster.transport.set(busy, Behavior::Refuse);
+    cluster.poll().await;
+    cluster.transport.set(busy, Behavior::Fail);
+    cluster.poll().await;
+    assert_eq!(metadata().status, "refused");
+}
+
+#[tokio::test(start_paused = true)]
 async fn old_or_mismatched_helpers_are_marked_update_required() {
     let cluster = cluster(CID, 3, &[4, 4]);
     cluster

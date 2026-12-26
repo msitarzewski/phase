@@ -1487,12 +1487,14 @@ pub fn make_shard_hydrate_handler(
     policy: Arc<PolicyEngine>,
     node_config: Arc<NodeConfigStore>,
     engine: Arc<ShardHydrationEngine>,
+    workload: RpcWorkloadGate,
 ) -> ShardHydrateHandler {
     let filter_policy = policy.clone();
     ShardHydrateHandler::new(move |caller: PeerId, request_bytes: Vec<u8>| {
         let policy = policy.clone();
         let node_config = node_config.clone();
         let engine = engine.clone();
+        let workload = workload.clone();
         async move {
             if let Some(reason) = shard_rpc_refusal(&policy, &node_config, &caller) {
                 return ShardHydrateReply::Refused(reason.to_string());
@@ -1505,6 +1507,12 @@ pub fn make_shard_hydrate_handler(
                     ));
                 }
             };
+            // Its tunnel would be refused next, so fetch nothing for it.
+            if matches!(req, ShardHydrateControlRequest::Start { .. })
+                && workload.in_use_by_other(&caller)
+            {
+                return ShardHydrateReply::Refused(SHARD_RPC_IN_USE.to_string());
+            }
             let budget = node_config
                 .snapshot()
                 .disk_budget_bytes
@@ -5393,6 +5401,87 @@ mod capacity_offer_tests {
         assert!(matches!(
             ask(&handler, peer_id_of(&waiting), &request).await,
             CapacityOfferReply::Offer(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_helper_in_use_prepares_no_slices_for_another_coordinator() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = peer_id_of(&NodeIdentity::generate());
+        let holder = NodeIdentity::generate();
+        let waiting = NodeIdentity::generate();
+        let gate = RpcWorkloadGate::default();
+        let handler = make_shard_hydrate_handler(
+            policy_enrolling(&[&holder, &waiting]),
+            cluster_config(true),
+            Arc::new(ShardHydrationEngine::new(
+                helper,
+                dir.path().join("slices"),
+                dir.path().join("rpc"),
+                None,
+                false,
+            )),
+            gate.clone(),
+        );
+        let ask = |coordinator: &NodeIdentity, request: ShardHydrateControlRequest| {
+            handler.respond(
+                peer_id_of(coordinator),
+                serde_json::to_vec(&request).unwrap(),
+            )
+        };
+        let start = |coordinator: &NodeIdentity| {
+            let manifest = crate::shard_plan::SliceHydrationManifest {
+                schema_version: crate::shard_plan::SLICE_HYDRATION_SCHEMA_VERSION,
+                model_cid_hex: "a".repeat(64),
+                coordinator_peer_id: peer_id_of(coordinator).to_string(),
+                helper_peer_id: helper.to_string(),
+                source_url: None,
+                issued_at_ms: unix_time_ms(),
+                expires_at_ms: unix_time_ms() + 60_000,
+                tensors: vec![SliceTensorEntry {
+                    name: "blk.0.ffn_gate.weight".into(),
+                    layer: 0,
+                    offset: 0,
+                    size: 128 * 1024,
+                    sha256_hex: "b".repeat(64),
+                    fnv64_hex: None,
+                }],
+            };
+            ShardHydrateControlRequest::Start {
+                signed_manifest: crate::shard_plan::sign_slice_hydration_manifest(
+                    coordinator,
+                    manifest,
+                )
+                .unwrap(),
+            }
+        };
+        let model_cid_hex = "a".repeat(64);
+        let in_use = ShardHydrateReply::Refused(SHARD_RPC_IN_USE.to_string());
+
+        let connection = gate.try_text(peer_id_of(&holder)).unwrap();
+        assert_eq!(ask(&waiting, start(&waiting)).await, in_use);
+        assert!(!dir.path().join("slices").exists());
+        // It can still follow and stop what it started before.
+        for request in [
+            ShardHydrateControlRequest::Poll {
+                model_cid_hex: model_cid_hex.clone(),
+            },
+            ShardHydrateControlRequest::Cancel { model_cid_hex },
+        ] {
+            assert!(matches!(
+                ask(&waiting, request).await,
+                ShardHydrateReply::Ok(_)
+            ));
+        }
+        assert!(matches!(
+            ask(&holder, start(&holder)).await,
+            ShardHydrateReply::Ok(_)
+        ));
+
+        drop(connection);
+        assert!(matches!(
+            ask(&waiting, start(&waiting)).await,
+            ShardHydrateReply::Ok(_)
         ));
     }
 

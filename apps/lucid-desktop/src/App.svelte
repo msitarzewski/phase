@@ -338,7 +338,10 @@
     return parts.length > 0 ? parts.join(" · ") : null;
   }
 
-  function peerStatusHint(peerId: string): { text: string; tone: "warn" | "danger" } | null {
+  function peerStatusHint(
+    peerId: string,
+    connected: boolean,
+  ): { text: string; tone: "warn" | "danger" } | null {
     const meta = peerMetadataFor(peerId);
     if (!meta) return null;
     if (meta.status === "refused") {
@@ -353,7 +356,8 @@
         return { text: "Paused", tone: "warn" };
       }
       if (reason.includes("in use")) {
-        return { text: "In use by another computer", tone: "warn" };
+        // Its last word before it went away says nothing about now.
+        return connected ? { text: "In use by another computer", tone: "warn" } : null;
       }
       return { text: "Refused", tone: "danger" };
     }
@@ -6492,7 +6496,7 @@
             <ul class="peer-list connection-list">
               {#each clusterHelperCandidates as peer (peer.peer_id)}
                 {@const hwChip = peerHardwareChip(peer.peer_id)}
-                {@const hint = peerStatusHint(peer.peer_id)}
+                {@const hint = peerStatusHint(peer.peer_id, peer.path != null)}
                 <li class="peer-row">
                   <label class="toggle-row" style="gap: 8px; cursor: pointer; flex: 1;">
                     <input

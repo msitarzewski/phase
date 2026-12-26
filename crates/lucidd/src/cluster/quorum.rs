@@ -1787,9 +1787,17 @@ impl QuorumEngine {
                     }
                 }
                 record_peer_metadata(&mut state.peer_metadata, peer, &outcome);
-                if let Some(helper) = state.helpers.iter_mut().find(|h| h.peer == peer) {
-                    helper.last_polled = Some(polled_at);
-                    apply_outcome(helper, outcome);
+                let status = state
+                    .helpers
+                    .iter_mut()
+                    .find(|h| h.peer == peer)
+                    .map(|helper| {
+                        helper.last_polled = Some(polled_at);
+                        apply_outcome(helper, outcome);
+                        helper.status
+                    });
+                if status == Some(HelperStatus::Stale) {
+                    forget_in_use(&mut state.peer_metadata, &peer);
                 }
             }
             for (peer, outcome) in candidate_outcomes {
@@ -2014,6 +2022,17 @@ fn record_peer_metadata(
             }
         }
         table.insert(key, meta);
+    }
+}
+
+/// A helper that stopped answering may be free by now: drop what it said about
+/// being in use, and keep its name and hardware.
+fn forget_in_use(table: &mut BTreeMap<String, PeerClusterMetadata>, peer: &PeerId) {
+    if let Some(meta) = table.get_mut(&peer.to_string()) {
+        if meta.refusal_reason.as_deref() == Some(crate::shard_worker::SHARD_RPC_IN_USE) {
+            meta.status = "stale".to_string();
+            meta.refusal_reason = None;
+        }
     }
 }
 

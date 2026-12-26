@@ -3267,6 +3267,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 policy.clone(),
                 node_config_store.clone(),
                 hydration_engine,
+                rpc_workload_gate.clone(),
             ),
         ))?;
     }
