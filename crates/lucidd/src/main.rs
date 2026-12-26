@@ -2674,6 +2674,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     quorum_handle.set_spread_mode(startup_cfg.cluster_spread_mode);
                     quorum_handle.set_pause_on_relayed(startup_cfg.cluster_pause_on_relayed);
                     quorum_handle.set_exclude_local(startup_cfg.cluster_exclude_local);
+                    quorum_handle.set_gpu_order(startup_cfg.cluster_gpu_order.clone());
                     cluster_quorum = Some(quorum_handle);
                 }
                 let config = LlamaCppConfig {
