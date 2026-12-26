@@ -1005,6 +1005,10 @@ async fn web_gateway_html_contains_cluster_verified_and_web_toggle_without_inner
     assert!(html.contains("AUTO_MODEL"));
     assert!(!html.contains("model: AUTO_MODEL"));
     assert!(html.contains("model: \"auto\", messages: auditMessages"));
+    // Verify names what a follow-up was about, for live and restored replies.
+    assert!(html.contains("standaloneQuestionField(event.standalone_question)"));
+    assert!(html.contains("standaloneQuestionField(item.standaloneQuestion)"));
+    assert!(html.contains("chatPayload.standalone_question = ctx.standaloneQuestion"));
     assert!(html.contains("id=\"export-chat\""));
     assert!(html.contains("exportChatMarkdown"));
     assert!(html.contains("queuedStatus"));
@@ -1586,7 +1590,11 @@ async fn loopback_routed_fixture(
                     hits.lock()
                         .unwrap()
                         .push(match headers.get("x-lucid-public-turn") {
-                            Some(turn) => format!("{model} {}", turn.to_str().unwrap()),
+                            Some(turn) => {
+                                let next = headers.contains_key("x-lucid-public-turn-continues");
+                                let next = if next { " continues" } else { "" };
+                                format!("{model} {}{next}", turn.to_str().unwrap())
+                            }
                             None => model.clone(),
                         });
                     let mode = modes
@@ -1650,9 +1658,21 @@ async fn web_gateway_both_requests_of_a_follow_up_carry_one_turn_id() {
     let hits = hits.lock().unwrap().clone();
     assert_eq!(hits.len(), 4, "hits={hits:?}");
     assert_eq!(hits[0].len(), "public-model ".len() + 32);
-    assert_eq!(hits[0], hits[1]);
-    assert_eq!(hits[2], hits[3]);
+    // The second one says that a provider has already seen the turn.
+    assert_eq!(hits[1], format!("{} continues", hits[0]));
+    assert_eq!(hits[3], format!("{} continues", hits[2]));
     assert_ne!(hits[0], hits[2]);
+    server.abort();
+
+    // No provider took the first request, so the second may still find one.
+    let (_, state, hits, server) =
+        loopback_routed_fixture(&[("public-model", Upstream::Status(503))]).await;
+    let grounder = StubWebGrounder::new(Err(GatewayError));
+    let router = build_web_gateway_router(state.with_web_grounder(Arc::new(grounder)));
+    post(&router, IP, ask).await;
+    let hits = hits.lock().unwrap().clone();
+    assert_eq!(hits.len(), 2, "hits={hits:?}");
+    assert_eq!(hits[0], hits[1]);
     server.abort();
 }
 
@@ -2712,6 +2732,8 @@ async fn web_gateway_follow_up_searches_name_the_subject_or_fall_back() {
         raw.contains("\"web_queries\":[\"Le Sserafim members\"]"),
         "raw={raw}"
     );
+    let done = frames(&raw).pop().unwrap();
+    assert_eq!(done["standalone_question"], "Le Sserafim members");
     {
         let requests = mock.requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
@@ -2759,6 +2781,45 @@ async fn web_gateway_follow_up_searches_name_the_subject_or_fall_back() {
     assert!(mock.requests.lock().unwrap()[1].messages[1]
         .content
         .contains("that question meant:\nLe Sserafim members"));
+
+    // The page sends only the question and the reply, with the standalone
+    // question it got back: no second request, and no other chat text.
+    mock.requests.lock().unwrap().clear();
+    let searches = grounder.seen_prompts.lock().unwrap().len();
+    let verify_pair = |standalone: &str| {
+        json!({
+            "model": "public-model",
+            "web_search": true,
+            "verify_claims": true,
+            "standalone_question": standalone,
+            "messages": [
+                {"role": "user", "content": "Who are the band members?"},
+                {"role": "assistant", "content": "Robbie Robertson and Levon Helm."},
+            ],
+        })
+    };
+    let pair = verify_pair("  Le Sserafim\n members ");
+    body(post(&router, &client_ip(7), pair).await).await;
+    assert_eq!(
+        grounder.seen_prompts.lock().unwrap()[searches],
+        "Le Sserafim members"
+    );
+    {
+        let requests = mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let audit = &requests[0].messages[1].content;
+        assert!(audit.contains("Who are the band members?"));
+        assert!(audit.contains("that question meant:\nLe Sserafim members"));
+        assert!(!audit.contains("K-pop group"));
+    }
+    let long = post(&router, &client_ip(8), verify_pair(&"x".repeat(2_000))).await;
+    assert_eq!(long.status(), StatusCode::BAD_REQUEST);
+    // Only Verify reads it.
+    let mut unverified = verify_pair("cheap flights to Paris");
+    unverified["verify_claims"] = json!(false);
+    unverified["messages"].as_array_mut().unwrap().pop();
+    body(post(&router, &client_ip(9), unverified).await).await;
+    assert_eq!(last_search(), "Who are the band members?");
 
     // A `search_query` that Verify ignores does not stop the question from
     // being named; one that is really searched does.

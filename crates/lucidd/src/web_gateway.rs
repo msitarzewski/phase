@@ -217,6 +217,11 @@ struct ChatInput {
     /// being audited in `verify_claims` mode). Ignored unless >1 model is live.
     #[serde(default)]
     exclude_model: Option<String>,
+    /// For `verify_claims`: what the question meant in its conversation, as this
+    /// gateway reported it with the reply (`standalone_question`). Bounded and
+    /// sanitized; it saves sending the conversation to the auditor.
+    #[serde(default)]
+    standalone_question: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -394,6 +399,8 @@ pub struct GatewayRequest {
     /// Random ID shared by the requests of a chat turn that needs two, so both
     /// reach the same provider. New for every turn; it identifies nobody.
     pub turn: Option<String>,
+    /// A provider may already have seen this turn, so no other may take it.
+    pub turn_continues: bool,
     pub messages: Vec<ChatMessage>,
     pub max_tokens: u32,
 }
@@ -1440,6 +1447,19 @@ async fn chat(
         Ok(query) => query.flatten(),
         Err(_) => return error(StatusCode::BAD_REQUEST, "Invalid search query."),
     };
+    let known_question = match input
+        .standalone_question
+        .as_deref()
+        .filter(|_| input.verify_claims)
+        .map(sanitize_client_search_query)
+        .transpose()
+    {
+        Ok(question) => question
+            .flatten()
+            .map(|q| truncate_chars(&q, MAX_WEB_QUERY_CHARS))
+            .filter(|q| !is_meta_only_query(q)),
+        Err(_) => return error(StatusCode::BAD_REQUEST, "Invalid search query."),
+    };
     let mut byok_search = match extract_byok_search_config(&headers) {
         Ok(cfg) => cfg,
         Err(_) => return error(StatusCode::BAD_REQUEST, "Invalid search API key header."),
@@ -1463,9 +1483,11 @@ async fn chat(
     } else {
         None
     };
-    let client_query_was_used = web_grounding_plan
-        .as_ref()
-        .is_some_and(|plan| plan.queries.first() == client_search_query.as_ref());
+    let client_query_was_used = client_search_query.as_ref().is_some_and(|query| {
+        web_grounding_plan
+            .as_ref()
+            .is_some_and(|plan| plan.queries.first() == Some(query))
+    });
     if web_grounding_plan.is_some() {
         if let Err(seconds) = state.admit_web(ip) {
             drop(lease);
@@ -1517,13 +1539,17 @@ async fn chat(
     // answers the turn writes that query, so no other model sees the chat, and
     // both requests carry one turn ID, so no other provider does either.
     let mut turn: Option<String> = None;
+    let mut turn_continues = false;
     let mut early_lease = None;
     let mut standalone_question: Option<String> = None;
     if let Some(plan) = web_grounding_plan
         .as_mut()
         .filter(|_| !client_query_was_used)
     {
-        if let Some(idx) = follow_up_question_idx(&input.messages, input.verify_claims) {
+        let known = known_question.zip(web_question_idx(&input.messages, input.verify_claims));
+        let named = if let Some((question, idx)) = known {
+            Some((question, idx))
+        } else if let Some(idx) = follow_up_question_idx(&input.messages, input.verify_claims) {
             let Some(lease) = select_model() else {
                 return ChatFailure::NoProviderReady.into_response();
             };
@@ -1531,27 +1557,31 @@ async fn chat(
                 state.backend.as_ref(),
                 &lease,
                 turn.insert(uuid::Uuid::new_v4().simple().to_string()),
+                &mut turn_continues,
                 &input.messages[..=idx],
                 deadline.min(Instant::now() + SEARCH_QUERY_BUDGET),
             )
             .await;
-            if let Some(question) = question {
-                // Plan again as if the user had typed the full question, so
-                // claim checks and the fallback search name the subject too.
-                let mut thread = input.messages.clone();
-                thread[idx].content.clone_from(&question);
-                let named =
-                    resolve_web_grounding_plan(&thread, client_search_query, input.verify_claims)
-                        .filter(|named| named.queries.first() == Some(&question));
-                if let Some(named) = named {
-                    *plan = WebGroundingPlan {
-                        is_verification: plan.is_verification,
-                        ..named
-                    };
-                    standalone_question = Some(question);
-                }
-            }
             early_lease = Some(lease);
+            question.map(|question| (question, idx))
+        } else {
+            None
+        };
+        if let Some((question, idx)) = named {
+            // Plan again as if the user had typed the full question, so claim
+            // checks and the fallback search name the subject too.
+            let mut thread = input.messages.clone();
+            thread[idx].content.clone_from(&question);
+            let named =
+                resolve_web_grounding_plan(&thread, client_search_query, input.verify_claims)
+                    .filter(|named| named.queries.first() == Some(&question));
+            if let Some(named) = named {
+                *plan = WebGroundingPlan {
+                    is_verification: plan.is_verification,
+                    ..named
+                };
+                standalone_question = Some(question);
+            }
         }
     }
     let mut web_sources: Vec<WebSource> = Vec::new();
@@ -1776,6 +1806,7 @@ async fn chat(
     let request = GatewayRequest {
         model: model_lease.model().to_owned(),
         turn,
+        turn_continues,
         messages,
         max_tokens: input
             .max_tokens
@@ -1911,6 +1942,9 @@ async fn chat(
         if !web_sources.is_empty() && !web_queries.is_empty() {
             terminal["web_queries"] = json!(web_queries);
         }
+        if let Some(question) = standalone_question {
+            terminal["standalone_question"] = json!(question);
+        }
         if input.verify_claims {
             terminal["verify_mode"] = json!(true);
             terminal["independent_auditor"] = json!(independent_auditor);
@@ -2033,6 +2067,9 @@ impl GatewayBackend for LoopbackGatewayBackend {
             .header("x-lucid-public-only", "true");
         if let Some(turn) = request.turn {
             post = post.header("x-lucid-public-turn", turn);
+            if request.turn_continues {
+                post = post.header("x-lucid-public-turn-continues", "true");
+            }
         }
         let response = post
             .json(&json!({
@@ -3105,29 +3142,36 @@ fn web_grounding_message_idx(messages: &[ChatMessage]) -> Option<usize> {
 /// The user message this web turn is about, when earlier replies in the thread
 /// may hold its subject. `None` when the message stands alone or names URLs.
 fn follow_up_question_idx(messages: &[ChatMessage], verify_claims: bool) -> Option<usize> {
+    web_question_idx(messages, verify_claims).filter(|&idx| {
+        messages[..idx].iter().any(|m| m.role == "assistant")
+            && extract_explicit_https_urls(&messages[idx].content).is_empty()
+    })
+}
+
+/// The user message this web turn is about.
+fn web_question_idx(messages: &[ChatMessage], verify_claims: bool) -> Option<usize> {
     let last_idx = messages.iter().rposition(|m| m.role == "user")?;
-    let idx = if verify_claims {
+    if verify_claims {
         let reply_idx = messages
             .iter()
             .rposition(|m| m.role == "assistant" && !m.content.trim().is_empty())?;
-        prior_substantive_user_idx(messages, reply_idx)?
+        prior_substantive_user_idx(messages, reply_idx)
     } else if is_verification_followup(messages[last_idx].content.trim()) {
-        prior_substantive_user_idx(messages, last_idx)?
+        prior_substantive_user_idx(messages, last_idx)
     } else {
-        web_grounding_message_idx(messages)?
-    };
-    (messages[..idx].iter().any(|m| m.role == "assistant")
-        && extract_explicit_https_urls(&messages[idx].content).is_empty())
-    .then_some(idx)
+        web_grounding_message_idx(messages)
+    }
 }
 
 /// Asks the leased model for a standalone search query for the last message in
 /// `thread`. `None` (search the message as typed) when the model fails, runs past
 /// `deadline` or answers with something the conversation does not support.
+/// `seen` is set once a provider may have read the conversation.
 async fn standalone_search_query(
     backend: &dyn GatewayBackend,
     lease: &ModelLease,
     turn: &str,
+    seen: &mut bool,
     thread: &[ChatMessage],
     deadline: Instant,
 ) -> Option<String> {
@@ -3154,6 +3198,7 @@ async fn standalone_search_query(
     let request = GatewayRequest {
         model: lease.model().to_owned(),
         turn: Some(turn.to_owned()),
+        turn_continues: false,
         messages: vec![
             ChatMessage {
                 role: "system".to_owned(),
@@ -3166,10 +3211,9 @@ async fn standalone_search_query(
         ],
         max_tokens: SEARCH_QUERY_MAX_TOKENS,
     };
-    let mut stream = timeout_at(deadline, backend.chat_detailed(request))
-        .await
-        .ok()?
-        .ok()?;
+    let reply = timeout_at(deadline, backend.chat_detailed(request)).await;
+    *seen = !matches!(reply, Ok(Err(ChatFailure::NoProviderReady)));
+    let mut stream = reply.ok()?.ok()?;
     let mut answer = String::new();
     loop {
         match timeout_at(deadline, stream.next()).await {
@@ -3190,7 +3234,8 @@ async fn standalone_search_query(
 }
 
 /// Accepts a model-written query only if at least half of its words come from
-/// the conversation, so an invented subject is never searched. The answer is a
+/// the conversation, so an invented subject is never searched, and if it is for
+/// the latest message ([`asks_for_latest`]). The answer is a
 /// stranger's: search operators (`site:`, `-word`, `!g`) and web addresses are
 /// reduced to plain words unless the user typed them.
 fn supported_search_query(answer: &str, conversation: &[ChatMessage]) -> Option<String> {
@@ -3244,8 +3289,53 @@ fn supported_search_query(answer: &str, conversation: &[ChatMessage]) -> Option<
                 })
         })
         .count();
-    (!terms.is_empty() && supported * 2 >= terms.len() && !is_meta_only_query(&query))
-        .then_some(query)
+    (!terms.is_empty()
+        && supported * 2 >= terms.len()
+        && !is_meta_only_query(&query)
+        && asks_for_latest(&query, conversation))
+    .then_some(query)
+}
+
+/// Whether `query` is a search for the last message in `thread`, and not only
+/// for something said before it: an earlier subject must not reach the search
+/// provider when the user has moved on. It has to share a word with that
+/// message, unless the message leaves its subject to the chat ("why?", "how old
+/// are they?"). Other languages have no word list here, and models often answer
+/// them in English, so for a message without any small English word, a word that
+/// is new to the chat counts as well.
+fn asks_for_latest(query: &str, thread: &[ChatMessage]) -> bool {
+    let Some((latest, earlier)) = thread.split_last() else {
+        return false;
+    };
+    let mut subject = HashSet::new();
+    let mut refers_back = false;
+    let mut english = false;
+    for word in latest
+        .content
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| word.chars().count() >= 2)
+    {
+        english |= word.is_ascii() && extract_search_keywords(word).is_empty();
+        match word {
+            "it" | "its" | "they" | "them" | "their" | "theirs" | "he" | "him" | "his" | "she"
+            | "her" | "hers" | "that" | "this" | "these" | "those" => refers_back = true,
+            "more" | "else" | "example" | "examples" | "explain" | "continue" | "did" | "does"
+            | "had" | "will" | "would" | "could" | "should" | "there" | "any" | "many" | "much"
+            | "really" | "so" | "not" => english = true,
+            _ if is_meta_verification_word(word) => {}
+            _ => subject.extend(search_terms(word)),
+        }
+    }
+    let wanted = search_terms(query);
+    if !wanted.is_disjoint(&subject) || subject.is_empty() || (refers_back && subject.len() == 1) {
+        return true;
+    }
+    let said_before: HashSet<String> = earlier
+        .iter()
+        .flat_map(|m| search_terms(&m.content))
+        .collect();
+    !english && !wanted.is_subset(&said_before)
 }
 
 /// Keeps punctuation that belongs to a word ("C++", "3.11", "K-pop") and turns
@@ -3792,6 +3882,7 @@ fn resolve_web_grounding_plan(
         find_prior_substantive_user(messages, last_idx)
             .map(|p| truncate_chars(p, MAX_WEB_QUERY_CHARS))
             .filter(|s| !s.eq_ignore_ascii_case(&primary) && non_meta_keywords(s).len() >= 2)
+            .filter(|s| asks_for_latest(s, &messages[..=last_idx]))
     } else {
         None
     };
@@ -6257,6 +6348,78 @@ mod tests {
     }
 
     #[test]
+    fn web_gateway_searches_are_for_the_latest_message() {
+        let thread = |latest: &str| {
+            [
+                ("user", "Tell me about Project Orchid"),
+                (
+                    "assistant",
+                    "Project Orchid moves the Austin office. Dana Reyes leads it.",
+                ),
+                ("user", latest),
+            ]
+            .map(|(role, content)| ChatMessage {
+                role: role.to_owned(),
+                content: content.to_owned(),
+            })
+        };
+        // A new question never sends the earlier subject to the search provider,
+        // neither as the model's query nor as the retry of an off-topic search.
+        for latest in [
+            "What is the population of Tokyo?",
+            "Best pizza in Chicago?",
+            "Is it raining in Tokyo?",
+            "Tokyo population",
+            "¿Cuál es la población de Tokio?",
+            "東京の人口は？",
+        ] {
+            for earlier in ["Project Orchid", "Dana Reyes Project Orchid Austin office"] {
+                assert_eq!(
+                    supported_search_query(earlier, &thread(latest)),
+                    None,
+                    "{latest:?} -> {earlier:?}"
+                );
+            }
+            let plan = resolve_web_grounding_plan(&thread(latest), None, false).unwrap();
+            assert_eq!(plan.queries, [latest]);
+            assert_eq!(plan.fallback_query, None, "{latest:?}");
+        }
+        assert_eq!(
+            supported_search_query(
+                "Tokyo population",
+                &thread("What is the population of Tokyo?")
+            )
+            .as_deref(),
+            Some("Tokyo population")
+        );
+        // Follow-ups as two live models rewrote them.
+        for (latest, answer) in [
+            ("who are its members?", "Project Orchid members"),
+            ("how old is it?", "Project Orchid Austin"),
+            ("who wrote it?", "Project Orchid Austin writers"),
+            ("is that true?", "Project Orchid Austin office"),
+            ("why?", "why Project Orchid"),
+            ("tell me more", "Project Orchid details"),
+            ("¿Quién la escribió?", "Who wrote Project Orchid"),
+            ("кто её написал?", "Project Orchid songwriter"),
+            ("Wann kam es raus?", "Project Orchid release date"),
+            ("誰が作曲したの？", "Project Orchid composer"),
+        ] {
+            assert_eq!(
+                supported_search_query(answer, &thread(latest)).as_deref(),
+                Some(answer),
+                "{latest:?}"
+            );
+        }
+        // A retry still helps a follow-up that names the earlier subject.
+        let plan = resolve_web_grounding_plan(&thread("Orchid budget overrun"), None, false);
+        assert_eq!(
+            plan.unwrap().fallback_query.as_deref(),
+            Some("Tell me about Project Orchid")
+        );
+    }
+
+    #[test]
     fn web_gateway_model_written_queries_must_come_from_the_conversation() {
         let chat = |messages: &[(&str, &str)]| -> Vec<ChatMessage> {
             messages
@@ -6278,8 +6441,8 @@ mod tests {
             Some("Le Sserafim members".to_owned())
         );
         assert_eq!(
-            query("<think>hm</think>Le Sserafim https://evil.example/x"),
-            Some("Le Sserafim".to_owned())
+            query("<think>hm</think>Le Sserafim band https://evil.example/x"),
+            Some("Le Sserafim band".to_owned())
         );
         for rejected in [
             "",
@@ -6297,7 +6460,7 @@ mod tests {
         ] {
             assert_eq!(query(rejected), None, "{rejected:?}");
         }
-        let long = query(&"Sserafim ".repeat(60)).unwrap();
+        let long = query(&"Sserafim band ".repeat(60)).unwrap();
         assert!(long.chars().count() <= MAX_WEB_QUERY_CHARS);
 
         // A provider cannot aim the search at a site, or hide one from it.

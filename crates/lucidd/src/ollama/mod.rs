@@ -926,6 +926,9 @@ pub const HEADER_PUBLIC_ONLY: &str = "x-lucid-public-only";
 /// Request header on `POST /v1/chat/completions`: a random ID shared by the
 /// Public Pool requests of one web chat turn, which all go to one provider.
 pub const HEADER_PUBLIC_TURN: &str = "x-lucid-public-turn";
+/// Request header beside [`HEADER_PUBLIC_TURN`]: a provider has already seen this
+/// turn, so refuse the request rather than choose one afresh.
+pub const HEADER_PUBLIC_TURN_CONTINUES: &str = "x-lucid-public-turn-continues";
 const HEADER_NO_PUBLIC_FALLBACK: &str = "x-lucid-no-public-fallback";
 
 /// HTTP response header advertising where the request was actually
