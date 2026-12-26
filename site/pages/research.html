@@ -17,14 +17,14 @@ description: Explore Phase's active research and upcoming tracks—including Pha
 </header>
 
 <section class="band" id="phase-boot">
-  <p class="act-kicker">Portable Computing Environment <span class="pill ok">Live US &amp; EU Mirrors · Desktop USB Creator in v0.3.9</span></p>
+  <p class="act-kicker">Portable Computing Environment <span class="pill ok">Live US &amp; EU Mirrors · Desktop USB Creator in v0.3.10</span></p>
   <h2>Phase Boot: a clean, private computer you can carry on a USB stick</h2>
   <p class="intro">Plug a small USB drive into an x86_64 laptop or desktop and boot straight into a clean, read-only RAM-backed Debian 13 environment powered by the same verified Phase engine—leaving zero writes behind on the host disk when you unplug.</p>
 
   <div class="act-split">
     <div class="story-card">
       <p class="story-lead">Not just a tool for spare GPU servers—a portable, privacy-focused computing environment for everyday people.</p>
-      <p>Phase Boot verifies every step cryptographically: an offline Ed25519 root key delegates time-bounded release keys, live US East (<code>boot.phasebased.net</code>) and EU Frankfurt (<code>eu.boot.phasebased.net</code>) mirrors serve signed manifests plus 2-of-2 signed UTC time (<code>/v1/time</code>), and <code>kexec</code> hands off into a read-only RAM-only OS with an interactive LUCID Console TUI. In <strong>LUCID Desktop <code>v0.3.9</code></strong>, open <strong>File → Create Boot Image…</strong> to download, verify, and flash a bootable USB with full SHA-256 readback.</p>
+      <p>Phase Boot verifies every step cryptographically: an offline Ed25519 root key delegates time-bounded release keys, live US East (<code>boot.phasebased.net</code>) and EU Frankfurt (<code>eu.boot.phasebased.net</code>) mirrors serve signed manifests plus 2-of-2 signed UTC time (<code>/v1/time</code>), and <code>kexec</code> hands off into a read-only RAM-only OS with an interactive LUCID Console TUI. In <strong>LUCID Desktop <code>v0.3.10</code></strong>, open <strong>File → Create Boot Image…</strong> to download, verify, and flash a bootable USB with full SHA-256 readback.</p>
     </div>
     <div>
       <h3>Experience modes</h3>
@@ -36,13 +36,13 @@ description: Explore Phase's active research and upcoming tracks—including Pha
       <p style="margin-top:14px"><strong>Honest status:</strong> Bare-metal x86_64 UEFI Wi-Fi → DHT/HTTPS → Ed25519 verify → RAM <code>kexec</code> → <code>lucidd</code> with 0 internal disk writes is live-verified on physical hardware and served from live US/EU mirrors today. Remaining tracks: Secure Boot UKI signing (reproducible builder shipped, custom db/shim enrollment pending), bare-metal ARM64 USB qualification (Apple Silicon remains VM-only), and independent external security audits before claiming Tails-equivalent anonymity.</p>
     </div>
   </div>
-  <p style="margin-top:18px"><a href="https://github.com/msitarzewski/phase/blob/main/memory-bank/releases/boot/README.md">Read the Phase Boot roadmap on GitHub →</a> · <a href="releases.html#v039">Download LUCID v0.3.9 to create a verified USB →</a></p>
+  <p style="margin-top:18px"><a href="https://github.com/msitarzewski/phase/blob/main/memory-bank/releases/boot/README.md">Read the Phase Boot roadmap on GitHub →</a> · <a href="releases.html#v0310">Download LUCID v0.3.10 to create a verified USB →</a></p>
 </section>
 
 <section class="band" id="global-pool">
-  <p class="act-kicker">Network Economics &amp; Fairness <span class="pill ok">B1–B4, Keep-Warm &amp; Dual-Region Web Gateways Live in v0.3.9 (Default-OFF)</span></p>
+  <p class="act-kicker">Network Economics &amp; Fairness <span class="pill ok">B1–B4, Keep-Warm &amp; Dual-Region Web Gateways Live in v0.3.10 (Default-OFF)</span></p>
   <h2>Safe, open global compute—without accounts, billing, or tokens</h2>
-  <p class="intro">Phases B1–B4 of the Open Public Compute Network—including Desktop's isolated outbound-only ephemeral <code>libp2p</code> transport swarm, operator Pinned Keep-Warm (<code>pinned_cluster_models</code>), and dual-region stateless Web Chat Gateways (<a href="https://chat.phasebased.net/">US East</a> &amp; <a href="https://eu.chat.phasebased.net/">EU Frankfurt</a>)—ship in <code>v0.3.9</code> (strictly default-OFF on Desktop), opening zero-friction community inference without letting spam, freeloaders, or untrusted peers ever compromise private devices.</p>
+  <p class="intro">Phases B1–B4 of the Open Public Compute Network—including Desktop's isolated outbound-only ephemeral <code>libp2p</code> transport swarm, operator Pinned Keep-Warm (<code>pinned_cluster_models</code>), and dual-region stateless Web Chat Gateways (<a href="https://chat.phasebased.net/">US East</a> &amp; <a href="https://eu.chat.phasebased.net/">EU Frankfurt</a>)—ship in <code>v0.3.10</code> (strictly default-OFF on Desktop), opening zero-friction community inference without letting spam, freeloaders, or untrusted peers ever compromise private devices.</p>
   <div class="grid">
     <div class="card">
       <h3>No mandatory sharing &amp; instant preemption</h3>
@@ -81,7 +81,7 @@ description: Explore Phase's active research and upcoming tracks—including Pha
   <ul class="list">
     <li><strong>LUMEN cross-platform remote ACLs:</strong> First-party image generation, compile-time verified runtime distribution, and one-click SHA-256-verified downloads for <strong>SD 1.5</strong>, <strong>FLUX.3 Klein</strong> (txt2img + img2img reference editing), and <strong>Qwen-Image 2.1 Turbo</strong> ship opt-in in <code>v0.3.0</code> and are live-verified end-to-end across all 9 workload types. Remaining work focuses on native Windows and Linux ACL qualification for remote sharing. <a href="lumen.html">Explore LUMEN →</a></li>
     <li><strong>PLASM shared circles:</strong> Default-deny Trusted Circle compute (with pre-approved task allowlists, verified digital receipts, and instant mid-run cancellation) ships in <code>v0.3.0</code> and is verified 7/7 live across two physical Macs. Remaining work focuses on Windows ACL qualification, desktop UI controls, and broader multi-peer scheduling. <a href="plasm.html">Explore PLASM →</a></li>
-    <li><strong>Phase Boot Secure Boot &amp; ARM64 qualification:</strong> Live signed US/EU mirrors (<code>boot.phasebased.net</code> &amp; <code>eu.boot.phasebased.net</code>), Desktop one-click verified USB creation, and bare-metal x86_64 Wi-Fi <code>kexec</code> (0 disk writes) are live in <code>v0.3.9</code>; next up are Secure Boot UKI signing enrollment and bare-metal ARM64 qualification.</li>
+    <li><strong>Phase Boot Secure Boot &amp; ARM64 qualification:</strong> Live signed US/EU mirrors (<code>boot.phasebased.net</code> &amp; <code>eu.boot.phasebased.net</code>), Desktop one-click verified USB creation, and bare-metal x86_64 Wi-Fi <code>kexec</code> (0 disk writes) are live in <code>v0.3.10</code>; next up are Secure Boot UKI signing enrollment and bare-metal ARM64 qualification.</li>
   </ul>
 </section>
 

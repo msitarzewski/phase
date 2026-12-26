@@ -21,7 +21,7 @@ On first startup, `lucidd` seeds a commented `policy.toml` if none exists. Chang
 auto_pause_on_battery = true
 
 # Pause remote peers when the hottest detected sensor exceeds this threshold (°C).
-# Omit or comment out to disable thermal gating.
+# Set to inf to disable thermal gating. Without this line, the limit is 75.
 auto_pause_on_thermal_threshold_c = 75.0
 
 # Informational VRAM headroom target (GiB).

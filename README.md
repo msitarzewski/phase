@@ -4,16 +4,16 @@
 
 Phase is a workload-neutral, Apache-2.0 peer-to-peer substrate (`libp2p 0.57`, persistent Ed25519 identities, signed job manifests, streaming execution receipts, and content-addressed blob transfer) built with `#![deny(unsafe_code)]`, zero accounts, zero billing, and zero vendor lock-in.
 
-- **Website & Docs:** [phasebased.net](https://phasebased.net/) · **[Try Web Chat (US)](https://chat.phasebased.net/)** · **[EU Mirror](https://eu.chat.phasebased.net/)** · **[Get LUCID `v0.3.9` (Releases)](https://github.com/msitarzewski/phase/releases/tag/v0.3.9)** · **[Security Policy](SECURITY.md)** · **[60-Second Quickstart](docs/friends-and-family-quickstart.md)**
+- **Website & Docs:** [phasebased.net](https://phasebased.net/) · **[Try Web Chat (US)](https://chat.phasebased.net/)** · **[EU Mirror](https://eu.chat.phasebased.net/)** · **[Get LUCID `v0.3.10` (Releases)](https://github.com/msitarzewski/phase/releases/tag/v0.3.10)** · **[Security Policy](SECURITY.md)** · **[60-Second Quickstart](docs/friends-and-family-quickstart.md)**
 - **AI Crawler & Agent Discovery:** [`llms.txt`](https://phasebased.net/llms.txt) · [`llms-full.txt`](https://phasebased.net/llms-full.txt) · **[HTTP API](site/help/http-api.md)** · **[Network Protocols](site/help/protocols.md)** · **[Receipt Spec](docs/RECEIPT-SPEC.md)** · **[Run a Relay or Web Gateway](docs/community-infrastructure.md)**
 
 ---
 
 ## Start with LUCID in 60 seconds
 
-Every GitHub Release ships a unified `SHA256SUMS.txt` verified fail-closed before unpacking, with signed OS installers and verified in-app (**Settings -> Software Updates**) and CLI (`lucidd update`) updates. Latest stable release: **`v0.3.9`** — zero accounts, zero billing, zero lock-in.
+Every GitHub Release ships a unified `SHA256SUMS.txt` verified fail-closed before unpacking, with signed OS installers and verified in-app (**Settings -> Software Updates**) and CLI (`lucidd update`) updates. Latest stable release: **`v0.3.10`** — zero accounts, zero billing, zero lock-in.
 
-- **macOS (Apple Silicon + Intel Consumer-First, Desktop `.dmg` + CLI):** Download the Apple Developer ID notarized & stapled `LUCID_0.3.9_aarch64.dmg` (M1–M5) or `LUCID_0.3.9_x64.dmg` (Intel Consumer-First) from [Releases](https://github.com/msitarzewski/phase/releases), or run (auto-detects architecture):
+- **macOS (Apple Silicon + Intel Consumer-First, Desktop `.dmg` + CLI):** Download the Apple Developer ID notarized & stapled `LUCID_0.3.10_aarch64.dmg` (M1–M5) or `LUCID_0.3.10_x64.dmg` (Intel Consumer-First) from [Releases](https://github.com/msitarzewski/phase/releases), or run (auto-detects architecture):
   ```bash
   curl -fsSL https://raw.githubusercontent.com/msitarzewski/phase/main/scripts/install-lucid.sh | bash -s -- --app
   ```
@@ -33,7 +33,7 @@ See [site/help/install.md](site/help/install.md) for checksum verification, offl
 
 ## The three flagships
 
-### LUCID — Private AI inference, Capability Mesh & GPU pooling (Shipping in `v0.3.9` · AGPL-3.0-or-later)
+### LUCID — Private AI inference, Capability Mesh & GPU pooling (Shipping in `v0.3.10` · AGPL-3.0-or-later)
 
 Personal, private, powerful AI on your own machines and across friends or teams you explicitly invite — running locally or pooled across heterogeneous GPUs without accounts or cloud middlemen.
 
@@ -100,7 +100,7 @@ See **[SECURITY.md](SECURITY.md)** for the full threat model, multi-round cross-
 - **GPU pooling trust model:** Tier-1 Trusted-Circle GPU pooling carries **SSH-equivalent trust** among explicitly invited peers. Tier-2 `UntrustedSpotChecked` sharding remains **fail-closed**.
 - **Open Public Pool, Phase B4 Ephemeral Desktop Transport & Dual-Region Web Gateways (`v0.3.0`, default-OFF):** Both `public_consume_enabled` and `public_donate_enabled` default strictly to `false`, enforce `Local > Trusted Circle > Public Pool` GPU preemption, reject tools/images/sharding/WASM on public text routes, guard private Desktop chats with `X-Lucid-No-Public-Fallback: true`, and lock WAV/PDF attachment threads strictly private. In `v0.3.0`, **Phase B4** isolates persistent Desktop Public Pool consumption onto a dedicated outbound-only in-memory `libp2p` swarm (`NodeIdentity::generate()`, 30-min idle + rate-limited manual rotation, zero persistent `PeerId` leakage).
 - **Managed runtime isolation:** Optional portable Node.js `v24.23.0` LTS, `llama.cpp b13526` (plus recognized legacy `b12977`), LUMEN `sd-cli`, and curated Starter Text/Vision/Image downloads are pinned by compile-time SHA-256 over strict HTTPS origin allowlists with held advisory `.tmp` locks through atomic rename, and remain disabled in Tor/TailsOS mode. See [docs/managed-runtimes.md](docs/managed-runtimes.md).
-- **Active post-`v0.3.9` roadmap tracks:** Cross-gateway load heartbeats, hostile-testnet soak & abuse qualification, independent correctness-evidence validator seam, native Windows & Linux LUMEN ACL qualification, Phase Boot Secure Boot UKI signing & ARM64 bare-metal qualification, and Linux ARM64 VM qualification.
+- **Active post-`v0.3.10` roadmap tracks:** Cross-gateway load heartbeats, hostile-testnet soak & abuse qualification, independent correctness-evidence validator seam, native Windows & Linux LUMEN ACL qualification, Phase Boot Secure Boot UKI signing & ARM64 bare-metal qualification, and Linux ARM64 VM qualification.
 
 ---
 
