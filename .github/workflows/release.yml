@@ -29,8 +29,10 @@ on:
         default: true
         type: boolean
 
+# Only the job that publishes may write. The builds run cargo build scripts and
+# npm lifecycle scripts.
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -83,7 +85,8 @@ jobs:
     # Ubuntu 22.04 (glibc 2.35) so they also start on Debian 12 (2.36) and
     # Ubuntu 22.04. A container, because GitHub removes the ubuntu-22.04
     # runners in April 2027.
-    container: ubuntu:22.04
+    container: ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
+    timeout-minutes: 60
     steps:
       - name: Install build dependencies
         env:
@@ -96,6 +99,8 @@ jobs:
 
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -138,6 +143,14 @@ jobs:
           npx tauri build --bundles deb
           cp src-tauri/target/release/bundle/deb/*.deb "$GITHUB_WORKSPACE/dist-upload/"
 
+      - name: Check that the programs start on glibc 2.35
+        run: |
+          for program in target/release/lucidd apps/lucid-desktop/src-tauri/target/release/lucid-desktop; do
+            needs="$(objdump -T "$program" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -uV | tail -n 1)"
+            echo "$program needs ${needs:?no glibc version found}"
+            printf '%s\n' "$needs" GLIBC_2.35 | sort -CV
+          done
+
       - name: Upload Linux bundle
         uses: actions/upload-artifact@v4
         with:
@@ -145,6 +158,7 @@ jobs:
           path: |
             dist-upload/*.tar.gz
             dist-upload/*.deb
+          if-no-files-found: error
 
   build-macos:
     name: Build macOS Apple Silicon (CLI + LUCID.app)
@@ -154,6 +168,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -779,6 +795,8 @@ jobs:
     name: Checksum & Publish GitHub Release
     needs: [build-linux, build-macos, build-macos-intel, verify-windows-release]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download publishable release bundles
         uses: actions/download-artifact@v4
