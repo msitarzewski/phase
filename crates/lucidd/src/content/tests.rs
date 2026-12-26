@@ -835,6 +835,127 @@ async fn verified_gguf_activates_only_when_a_local_llama_worker_is_configured() 
     assert_eq!(loaded[0].context_length, 16_384);
 }
 
+/// A two-layer GGUF holding one small tensor for each of `layers`.
+fn gguf_with_layers(layers: &[u32]) -> Vec<u8> {
+    fn text(file: &mut Vec<u8>, value: &str) {
+        file.extend_from_slice(&(value.len() as u64).to_le_bytes());
+        file.extend_from_slice(value.as_bytes());
+    }
+    let mut file = b"GGUF".to_vec();
+    file.extend_from_slice(&3_u32.to_le_bytes());
+    file.extend_from_slice(&(1 + layers.len() as u64).to_le_bytes());
+    file.extend_from_slice(&2_u64.to_le_bytes());
+    text(&mut file, "general.architecture");
+    file.extend_from_slice(&8_u32.to_le_bytes());
+    text(&mut file, "llama");
+    text(&mut file, "llama.block_count");
+    file.extend_from_slice(&4_u32.to_le_bytes());
+    file.extend_from_slice(&2_u32.to_le_bytes());
+    let names = std::iter::once("token_embd.weight".to_string())
+        .chain(layers.iter().map(|n| format!("blk.{n}.attn_norm.weight")));
+    for (index, name) in names.enumerate() {
+        text(&mut file, &name);
+        file.extend_from_slice(&1_u32.to_le_bytes()); // dimensions
+        file.extend_from_slice(&16_u64.to_le_bytes());
+        file.extend_from_slice(&0_u32.to_le_bytes()); // F32
+        file.extend_from_slice(&(64 * index as u64).to_le_bytes());
+    }
+    let data_start = file.len().div_ceil(32) * 32;
+    file.resize(data_start + 64 * (1 + layers.len()), 0);
+    file
+}
+
+#[tokio::test]
+async fn a_draft_head_is_neither_installed_nor_restored_as_a_model() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(ArtifactStore::new(temp.path().join("store")).unwrap());
+    let verified_dir = temp.path().join("verified");
+    let dht = Arc::new(TestDht::default());
+    let plane = |registry: Arc<ModelRegistry>| {
+        ContentPlane::new(
+            Arc::new(Discovery::new(Default::default()).unwrap()),
+            registry,
+            store.clone(),
+            verified_dir.clone(),
+            ContentPlaneConfig::default(),
+        )
+        .unwrap()
+    };
+    let saved = Arc::new(ModelRegistry::new(NodeIdentity::generate(), dht.clone()));
+    let before = plane(saved.clone());
+    let add = |layers: &[u32]| {
+        let bytes = gguf_with_layers(layers);
+        let blob = store.add_blob(&bytes).unwrap();
+        let cid = ModelCid::from_hex(blob.as_str()).unwrap();
+        (cid, bytes)
+    };
+    // The layers decide, not the name: `chat-mtp` is a complete model that
+    // includes its own head, `renamed-head` is only a head.
+    let (model, bytes) = add(&[0, 1]);
+    before
+        .register_installed("chat-mtp", model, bytes.len() as u64, &None)
+        .await
+        .unwrap();
+    let (head, bytes) = add(&[1]);
+    let refused = before
+        .register_installed("renamed-head", head, bytes.len() as u64, &None)
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("draft head"), "{refused}");
+
+    // A catalog saved by a version that still accepted the head.
+    std::fs::write(verified_dir.join(format!("{}.gguf", head.to_hex())), &bytes).unwrap();
+    saved
+        .register_installed_content_for_tests("renamed-head", head, bytes.len() as u64)
+        .await
+        .unwrap();
+    before.persist_installed_catalog().await.unwrap();
+
+    let registry = Arc::new(ModelRegistry::new(NodeIdentity::generate(), dht));
+    let restored = plane(registry.clone())
+        .restore_installed_catalog()
+        .await
+        .unwrap();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].model_id, "chat-mtp");
+    assert_eq!(registry.local_installed_async().await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_model_folder_offers_full_models_and_no_draft_heads() {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("models");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("chat-mtp.gguf"), gguf_with_layers(&[0, 1])).unwrap();
+    std::fs::write(folder.join("renamed-head.gguf"), gguf_with_layers(&[1])).unwrap();
+    // Unreadable, so only its name tells.
+    std::fs::write(folder.join("mtp-chat.gguf"), b"GGUF\x03\0\0\0draft").unwrap();
+    let is_head = |name: &str| {
+        crate::shard_plan::is_draft_head_file(&folder.join(format!("{name}.gguf")), name)
+    };
+    assert!(!is_head("chat-mtp"));
+    assert!(is_head("renamed-head"));
+    assert!(is_head("mtp-chat"));
+
+    let registry = ModelRegistry::new(NodeIdentity::generate(), Arc::new(TestDht::default()));
+    let store = Arc::new(ArtifactStore::new(temp.path().join("store")).unwrap());
+    for (name, usable) in [("chat-mtp", true), ("renamed-head", false)] {
+        let imported = registry
+            .import_verified_gguf(
+                store.clone(),
+                folder.clone(),
+                folder.join(format!("{name}.gguf")),
+                temp.path().join("verified"),
+                name,
+                4096,
+                1,
+                "llama.cpp",
+            )
+            .await;
+        assert_eq!(imported.is_ok(), usable, "{name}: {imported:?}");
+    }
+}
+
 #[tokio::test]
 async fn catalog_failure_rolls_back_installed_and_loaded_registry_state() {
     let temp = tempfile::tempdir().unwrap();

@@ -838,7 +838,20 @@ impl RpcPeerProxySet {
     /// spawn generation. Unlike [`Self::unattached_peers`], this never names
     /// a helper `llama-server` simply had not dialled yet when another one
     /// failed.
+    ///
+    /// Peers that refused because another coordinator is using them are left
+    /// out: see [`Self::in_use_peers`].
     pub(crate) fn attach_failed_peers(&self) -> Vec<PeerId> {
+        self.failed_peers(false)
+    }
+
+    /// Peers, in order, that refused a tunnel of the current spawn generation
+    /// because another coordinator is using them. Nothing is wrong with them.
+    pub(crate) fn in_use_peers(&self) -> Vec<PeerId> {
+        self.failed_peers(true)
+    }
+
+    fn failed_peers(&self, in_use: bool) -> Vec<PeerId> {
         let generation = self.spawn_generation.load(Ordering::SeqCst);
         let failed = self
             .failed_attaches
@@ -847,7 +860,7 @@ impl RpcPeerProxySet {
         self.proxies
             .iter()
             .map(|proxy| proxy.peer)
-            .filter(|peer| failed.contains(&(generation, *peer)))
+            .filter(|peer| failed.contains(&(generation, *peer, in_use)))
             .collect()
     }
 
@@ -973,8 +986,13 @@ impl Drop for RpcPeerProxy {
     }
 }
 
-/// Which peer's tunnel failed to attach in which spawn generation.
-type FailedAttaches = Arc<std::sync::Mutex<Vec<(u64, PeerId)>>>;
+/// Which peer's tunnel failed to attach in which spawn generation, and whether
+/// the peer refused it because another coordinator is using it.
+type FailedAttaches = Arc<std::sync::Mutex<Vec<(u64, PeerId, bool)>>>;
+
+fn refused_as_in_use(error: &anyhow::Error) -> bool {
+    format!("{error:#}").contains(crate::shard_worker::SHARD_RPC_IN_USE)
+}
 
 #[derive(Clone)]
 struct ProxyContext {
@@ -1160,6 +1178,11 @@ async fn serve_rpc_peer_connection(
                 );
                 (tunnel, true)
             }
+            Err(error) if refused_as_in_use(&error) => {
+                tracing::info!(%peer, "trusted-circle RPC helper is in use by another computer");
+                record_attach_outcome(context, generation, true);
+                return;
+            }
             Err(dedup_err) => {
                 tracing::debug!(
                     %peer,
@@ -1170,7 +1193,7 @@ async fn serve_rpc_peer_connection(
                     Ok(tunnel) => (tunnel, false),
                     Err(error) => {
                         tracing::warn!(%peer, error = %format!("{error:#}"), "trusted-circle RPC tunnel was not established");
-                        record_attach_failure(context, generation);
+                        record_attach_outcome(context, generation, refused_as_in_use(&error));
                         return;
                     }
                 }
@@ -1184,7 +1207,7 @@ async fn serve_rpc_peer_connection(
                 // `attach_failures` immediately so startup aborts before
                 // `llama-server` shifts `--tensor-split` onto surviving helpers.
                 tracing::warn!(%peer, error = %format!("{error:#}"), "trusted-circle RPC tunnel was not established");
-                record_attach_failure(context, generation);
+                record_attach_outcome(context, generation, refused_as_in_use(&error));
                 return;
             }
         }
@@ -1302,6 +1325,10 @@ async fn serve_rpc_peer_connection(
 }
 
 fn record_attach_failure(context: &ProxyContext, generation: u64) {
+    record_attach_outcome(context, generation, false);
+}
+
+fn record_attach_outcome(context: &ProxyContext, generation: u64, in_use: bool) {
     if context.spawn_generation.load(Ordering::SeqCst) == generation {
         // Named before the tick, so whoever the tick wakes can attribute it.
         {
@@ -1310,9 +1337,10 @@ fn record_attach_failure(context: &ProxyContext, generation: u64) {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             // Older generations can no longer be asked about.
-            failed.retain(|(recorded, _)| *recorded == generation);
-            if !failed.contains(&(generation, context.peer)) {
-                failed.push((generation, context.peer));
+            failed.retain(|(recorded, _, _)| *recorded == generation);
+            // The first reason stands; later dials fail for the same one.
+            if !failed.iter().any(|(_, peer, _)| *peer == context.peer) {
+                failed.push((generation, context.peer, in_use));
             }
         }
         context
@@ -2077,6 +2105,89 @@ mod tests {
         // A respawn starts a clean slate.
         proxies.begin_respawn();
         assert!(proxies.attach_failed_peers().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_helper_in_use_by_another_computer_refuses_at_once_and_is_not_blamed() {
+        let _gate = two_node_gate().await;
+        let coordinator_identity = NodeIdentity::generate();
+        let other_identity = NodeIdentity::generate();
+        let provider = discovery_for(&NodeIdentity::generate());
+        let coordinator = discovery_for(&coordinator_identity);
+        let other = discovery_for(&other_identity);
+        connect(&coordinator, &provider).await;
+        connect(&other, &provider).await;
+        let backend = EchoBackend::start().await;
+        let policy = policy_enrolling(&[&coordinator_identity, &other_identity]);
+        let workload = crate::shard_worker::RpcWorkloadGate::default();
+        provider
+            .set_shard_rpc_handler(Some(
+                crate::shard_worker::make_opt_in_inbound_shard_rpc_handler_with_gate(
+                    policy.clone(),
+                    cluster_config(true),
+                    backend.port,
+                    workload.clone(),
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+        let slices = tempfile::tempdir().unwrap();
+        provider
+            .set_shard_rpc_dedup_handler(Some(
+                crate::shard_worker::make_opt_in_inbound_shard_rpc_dedup_handler_with_gate(
+                    policy,
+                    cluster_config(true),
+                    backend.port,
+                    slices.path().join("slices"),
+                    workload.clone(),
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+        let peer = *provider.local_peer_id();
+        let bind = |discovery: Arc<Discovery>, hydrated: bool| async move {
+            // A helper with cached slices is reached over the dedup tunnel.
+            let hashes = HashMap::from([(peer, Arc::new(HashSet::from([[1_u8; 32]])))]);
+            RpcPeerOffload::new(discovery, vec![peer], RpcPeerTunnelConfig::default())
+                .unwrap()
+                .bind_subset_with_hydration(
+                    RpcClusterGate::new(|| true),
+                    &[peer],
+                    if hydrated { hashes } else { HashMap::new() },
+                )
+                .await
+                .unwrap()
+        };
+
+        // The other computer's model is loaded on the helper.
+        let theirs = bind(other, false).await;
+        let endpoint: SocketAddr = theirs.rpc_endpoints()[0].parse().unwrap();
+        let live = rpc_client(endpoint).await;
+
+        for hydrated in [false, true] {
+            let ours = bind(coordinator.clone(), hydrated).await;
+            let mut failures = ours.attach_failures();
+            let endpoint: SocketAddr = ours.rpc_endpoints()[0].parse().unwrap();
+            let mut client = TcpStream::connect(endpoint).await.unwrap();
+            client.write_all(&hello()).await.unwrap();
+            // Well before the deadline for a helper that never answers.
+            tokio::time::timeout(Duration::from_secs(3), failures.changed())
+                .await
+                .expect("refused without waiting")
+                .unwrap();
+            assert_eq!(ours.in_use_peers(), [peer]);
+            assert!(ours.attach_failed_peers().is_empty());
+        }
+
+        // Once their model is unloaded, this computer gets the helper.
+        drop(live);
+        drop(theirs);
+        let own = *coordinator.local_peer_id();
+        assert!(wait_until(Duration::from_secs(5), || !workload.in_use_by_other(&own)).await);
+        let ours = bind(coordinator, true).await;
+        let endpoint: SocketAddr = ours.rpc_endpoints()[0].parse().unwrap();
+        let _live = rpc_client(endpoint).await;
+        assert!(ours.in_use_peers().is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

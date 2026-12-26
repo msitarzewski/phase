@@ -120,6 +120,27 @@ const LLAMA_SERVER_HARDENING_ARGS: [&str; 5] = [
     "--no-slots",
 ];
 
+/// Draft-free speculative decoding for chat models split over RPC. Every
+/// decode step pays network round trips there, so verifying a run of tokens
+/// copied from earlier in the same request in one step saves most of them.
+///
+/// Only `ngram-simple` is safe here: it searches the current request's own
+/// tokens. `ngram-mod` (also what `--spec-default` selects) keeps one pool for
+/// the life of the server, so a repeated prompt generates measurably faster
+/// for a second user: the timing side channel that `--no-cache-prompt` closes.
+///
+/// A draft starts only after 24 matching tokens (upstream default 12). With
+/// 12, output that repeats a shape but not its values (JSON records) drafts
+/// mostly wrong tokens, and hybrid models then pay to restore state.
+const RPC_NGRAM_DRAFT_ARGS: [&str; 6] = [
+    "--spec-type",
+    "ngram-simple",
+    "--spec-ngram-simple-size-n",
+    "24",
+    "--spec-ngram-simple-size-m",
+    "48",
+];
+
 /// Bounded wait for a killed supervisor to reap its child and release the
 /// port before the slot is reused. Kill + reap is normally milliseconds.
 const SUPERVISOR_STOP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -507,13 +528,25 @@ fn slice_plan_changed_while_loading() -> WorkerError {
     ))
 }
 
+/// A load stopped because another computer's model is loaded on a helper.
+pub(crate) const HELPER_IN_USE_REFUSAL: &str =
+    "a helper this model needs is in use by another computer; try again when it is free";
+/// A load stopped because a helper did not attach for any other reason.
+pub(crate) const HELPER_NOT_CONNECTED_REFUSAL: &str =
+    "a helper this model needs did not connect (offline, refused, or not answering), so the load was stopped; its share is never moved onto this computer instead";
+
 /// Caller-facing refusal for a load whose peer devices did not all attach.
 /// Peer ids go to the log only: the caller may be a remote requester, and
 /// circle membership is not theirs to learn.
-fn rpc_peers_not_attached() -> WorkerError {
+fn rpc_peers_not_attached(proxies: Option<&rpc_peers::RpcPeerProxySet>) -> WorkerError {
+    let in_use = proxies.is_some_and(|proxies| !proxies.in_use_peers().is_empty());
     WorkerError::Other(
-        "trusted-circle RPC layer offload did not attach every enrolled peer (unreachable, refused, or assigned no layers); refusing to run those layers on this host instead"
-            .into(),
+        if in_use {
+            HELPER_IN_USE_REFUSAL
+        } else {
+            HELPER_NOT_CONNECTED_REFUSAL
+        }
+        .to_string(),
     )
 }
 
@@ -1652,7 +1685,8 @@ impl LlamaCppWorker {
             return Err(local_only_offload_refused(model_id));
         }
         // Tells the quorum which helpers' own tunnels failed (only those are
-        // excluded); with nobody to blame the plan backs off briefly instead.
+        // excluded) and which are in use elsewhere (they only stop counting);
+        // with nobody to blame the plan backs off briefly instead.
         let report_attach_failure = |proxies: Option<&rpc_peers::RpcPeerProxySet>| {
             if let (SpawnPlan::Ready(plan), Some(quorum)) =
                 (&spawn_plan, &self.inner.config.cluster_quorum)
@@ -1660,7 +1694,10 @@ impl LlamaCppWorker {
                 let failed = proxies
                     .map(rpc_peers::RpcPeerProxySet::attach_failed_peers)
                     .unwrap_or_default();
-                quorum.report_load_failed(model_id, plan.fingerprint(), &failed);
+                let in_use = proxies
+                    .map(rpc_peers::RpcPeerProxySet::in_use_peers)
+                    .unwrap_or_default();
+                quorum.report_load_failed(model_id, plan.fingerprint(), &failed, &in_use);
             }
         };
         let plan_still_active = || match (&spawn_plan, &self.inner.config.cluster_quorum) {
@@ -1721,7 +1758,7 @@ impl LlamaCppWorker {
                         "trusted-circle RPC peer failed to attach during llama-server startup; aborting load early"
                     );
                     report_attach_failure(rpc_peer_proxies.as_ref());
-                    Err(rpc_peers_not_attached())
+                    Err(rpc_peers_not_attached(rpc_peer_proxies.as_ref()))
                 }
                 HealthWaitError::Failed(e) => Err(WorkerError::Other(format!(
                     "llama-server health check: {e}"
@@ -1749,7 +1786,7 @@ impl LlamaCppWorker {
             );
             report_attach_failure(rpc_peer_proxies.as_ref());
             let _ = child.kill().await;
-            return Err(rpc_peers_not_attached());
+            return Err(rpc_peers_not_attached(rpc_peer_proxies.as_ref()));
         }
         // Re-validated under the load lock before anything is published: a
         // plan replaced during a long cold load must not start serving.
@@ -3038,6 +3075,9 @@ fn llama_server_command(
         cmd.arg("--split-mode").arg("layer");
         if let Some(split) = tensor_split {
             cmd.arg("--tensor-split").arg(split.trim());
+        }
+        if !embeddings {
+            cmd.args(RPC_NGRAM_DRAFT_ARGS);
         }
     }
     // Capture stdout/stderr so the supervisor can drain them (otherwise
