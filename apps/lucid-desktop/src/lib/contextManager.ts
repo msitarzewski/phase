@@ -97,6 +97,13 @@ const MORE_ABOUT_LUCID = `- LUCID runs on macOS, Windows and Linux. The Phase pr
 - Downloads: https://phasebased.net. Help: https://phasebased.net/help/.
 Answer questions about LUCID or Phase only from these facts and any phasebased.net pages you are given. If those do not cover it, say you do not know and give the help link. Never make up features, steps or links.`;
 
+// The names are the same in every language. "Phase" and "Lumen" are common words
+// too, so those need their capital, and lucid dreams, phase transitions and
+// "Phase 2" are something else. `names_lucid` in `web_gateway.rs` has the same rule.
+const NAMES_LUCID = /(?<![a-z0-9])(?:lucid(?![^a-z0-9]+dream)|phasebased|plasm)(?![a-z0-9])/i;
+const NAMES_PHASE =
+  /(?<![A-Za-z0-9])(?:P(?:hase|HASE)|L(?:umen|UMEN))(?![A-Za-z0-9])(?![^A-Za-z0-9]+(?:[0-9]|[Tt]ransition))/;
+
 /**
  * What is true about this chat. A model knows only its training, so without
  * this it names the company that trained it as its host. Web chat says the same
@@ -111,10 +118,11 @@ export function aboutLucid(input: {
   const where = input.publicPool
     ? "- This chat is in the LUCID desktop app and uses the LUCID Public Pool, so the model runs on a volunteer's computer. The company that trained the model does not host it, and nobody in this chat can tell whose computer it is or where it is.\n- The volunteer's computer can read this conversation, so it is not the place for private details."
     : "- This chat is in the LUCID desktop app. The model runs on the user's own computer or on computers in their Trusted Circle (their devices and people they invited), and a computer that runs it can read this conversation. The company that trained the model does not host it.";
-  // The names are the same in every language.
-  const named = input.userTexts.some((text) => /(?<![a-z0-9])(lucid|phase|phasebased|lumen|plasm)(?![a-z0-9])/i.test(text));
+  const named = input.userTexts.some((text) => NAMES_LUCID.test(text) || NAMES_PHASE.test(text));
+  // Someone else's computer may have named the model, so it stays a plain, short name.
+  const model = Array.from(input.model.replace(/["\\\p{C}\p{Zl}\p{Zp}]/gu, "")).slice(0, 128).join("");
   return [
-    `You are the assistant in this chat, answered by the AI model "${input.model}". These facts are certain and override your training and any web results:`,
+    `You are the assistant in this chat, answered by the AI model "${model}". These facts are certain and override your training and any web results:`,
     where,
     LUCID_PROJECT,
     named ? MORE_ABOUT_LUCID : "",
