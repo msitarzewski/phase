@@ -1423,7 +1423,12 @@ mod shard_rpc_tunnel {
         );
         let coordinator_key = hex::encode(coordinator.peer_id_bytes());
         policy
-            .update_config(|config| config.authorized_submitters = vec![coordinator_key])
+            .update_config(|config| {
+                config.authorized_submitters = vec![coordinator_key];
+                // The test machine's own heat or battery must not pause it.
+                config.auto_pause_on_thermal_threshold_c = None;
+                config.auto_pause_on_battery = false;
+            })
             .unwrap();
         (policy, policy_dir)
     }

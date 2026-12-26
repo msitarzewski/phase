@@ -6116,6 +6116,28 @@ async fn control_models_report_the_keep_warm_pin_per_model() {
     assert_eq!(pinned_flag(&by_cid.json()), true);
 }
 
+#[tokio::test]
+async fn a_null_thermal_limit_turns_it_off_and_an_omitted_one_changes_nothing() {
+    let (app, temp) = test_app_with_bind(|_| None, "llama.cpp", None, |router| router, true).await;
+    let token = std::fs::read_to_string(temp.path().join("control.token")).unwrap();
+    let limit_after = |body: serde_json::Value| {
+        let (app, token) = (app.clone(), token.clone());
+        async move {
+            let path = "/api/lucid/settings";
+            let saved = send_with_bearer(&app, Method::POST, path, Some(&token), Some(body)).await;
+            assert_eq!(saved.status, StatusCode::OK);
+            saved.json()["policy"]["thermal_limit_c"].clone()
+        }
+    };
+    let omitted = serde_json::json!({"auto_pause_on_battery": true});
+    let set = serde_json::json!({"thermal_limit_c": 82.5});
+    assert_eq!(limit_after(set).await, 82.5);
+    assert_eq!(limit_after(omitted.clone()).await, 82.5);
+    let off = serde_json::json!({"thermal_limit_c": null});
+    assert!(limit_after(off).await.is_null());
+    assert!(limit_after(omitted).await.is_null());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auto_discover_local_models_defaults_false_and_toggles_via_settings() {
     let (app, temp) = test_app_with_bind(|_| None, "llama.cpp", None, |router| router, true).await;

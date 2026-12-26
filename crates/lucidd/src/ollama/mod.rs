@@ -4747,7 +4747,7 @@ struct SettingsUpdateRequest {
     manual_pause: Option<bool>,
     #[serde(default)]
     auto_pause_on_battery: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present_or_null")]
     thermal_limit_c: Option<Option<f32>>,
     #[serde(default)]
     serve_model_content: Option<bool>,
