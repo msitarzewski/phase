@@ -931,6 +931,16 @@ pub const HEADER_PUBLIC_TURN: &str = "x-lucid-public-turn";
 pub const HEADER_PUBLIC_TURN_CONTINUES: &str = "x-lucid-public-turn-continues";
 const HEADER_NO_PUBLIC_FALLBACK: &str = "x-lucid-no-public-fallback";
 
+/// Starts the name of every Public Pool model in other apps, so the choice shows
+/// in any app. A model alias cannot contain `/`, so no other model has such a name.
+pub const PUBLIC_MODEL_PREFIX: &str = "public-pool/";
+const PUBLIC_POOL_NOT_CHOSEN: &str = "Only the Public Pool can answer this, and the request did not choose it. In LUCID, open Settings > General and turn on \"Let other apps use the Public Pool\". Then pick a model whose name starts with public-pool/.";
+const PUBLIC_POOL_APPS_OFF: &str = "Public Pool models are turned off for other apps. In LUCID, open Settings > General and turn on \"Let other apps use the Public Pool\".";
+const PUBLIC_POOL_TEXT_ONLY: &str = "Public Pool models answer plain text only. Turn off tools and images for this model, or pick a model on this computer or in your Trusted Circle.";
+const PUBLIC_POOL_CHAT_ONLY: &str =
+    "Public Pool models answer chat requests only. Use /api/chat or /v1/chat/completions.";
+const PRIVATE_CHAT_NOT_PUBLIC: &str = "Public pool fallback is disabled for private chats. Select a Public Pool model explicitly to use community inference.";
+
 /// HTTP response header advertising where the request was actually
 /// served. `local`, `trusted-circle-sharded`, `peer`, or `public-pool`;
 /// omitted on Refused.
@@ -1050,11 +1060,96 @@ fn parse_public_turn(headers: &HeaderMap) -> Option<&str> {
         .filter(|v| (16..=64).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
-/// Parse `X-Lucid-No-Public-Fallback`. When true (sent by Desktop on private
-/// Local/Trusted Circle chats), prevent silent fallback to Public Pool so
-/// private prompts/system instructions/history can never leak to strangers.
+/// Parse `X-Lucid-No-Public-Fallback` (sent by Desktop on private Local/Trusted
+/// Circle chats). A request reaches the Public Pool only when it chooses it; this
+/// header also refuses a request that does.
 fn parse_no_public_fallback(headers: &HeaderMap) -> bool {
     parse_restrictive_header(headers, HEADER_NO_PUBLIC_FALLBACK)
+}
+
+/// The alias behind a `public-pool/` name.
+fn public_model_alias(model: &str) -> Option<&str> {
+    let prefix = model.get(..PUBLIC_MODEL_PREFIX.len())?;
+    prefix
+        .eq_ignore_ascii_case(PUBLIC_MODEL_PREFIX)
+        .then(|| &model[PUBLIC_MODEL_PREFIX.len()..])
+}
+
+/// The Public Pool model a chat request chose, by header or by name, or why it
+/// may not have it. `None` keeps the request on this computer and its circle.
+fn chosen_public_model<'a>(
+    state: &AppState,
+    headers: &HeaderMap,
+    model: &'a str,
+    needs_tools_or_images: bool,
+) -> Result<Option<&'a str>, &'static str> {
+    let by_header = parse_public_only(headers);
+    let by_name = public_model_alias(model);
+    if !by_header && by_name.is_none() {
+        return Ok(None);
+    }
+    if parse_local_only(headers) {
+        return Err(if by_header {
+            "x-lucid-local-only and x-lucid-public-only cannot both be set"
+        } else {
+            "x-lucid-local-only cannot be used with a Public Pool model"
+        });
+    }
+    if !by_header {
+        if parse_no_public_fallback(headers) {
+            return Err(PRIVATE_CHAT_NOT_PUBLIC);
+        }
+        if !state.node_config.public_consume_apps_enabled() {
+            return Err(PUBLIC_POOL_APPS_OFF);
+        }
+    }
+    if needs_tools_or_images {
+        return Err(PUBLIC_POOL_TEXT_ONLY);
+    }
+    Ok(Some(by_name.unwrap_or(model)))
+}
+
+/// Why a request that did not choose the Public Pool is not sent there.
+fn public_pool_refusal(headers: &HeaderMap) -> &'static str {
+    if parse_no_public_fallback(headers) {
+        PRIVATE_CHAT_NOT_PUBLIC
+    } else {
+        PUBLIC_POOL_NOT_CHOSEN
+    }
+}
+
+/// Public Pool models other apps may choose, one per name. Empty while the
+/// switch for other apps is off.
+async fn public_models_for_apps(state: &AppState) -> Vec<crate::registry::ModelCapabilities> {
+    if !state.node_config.public_consume_apps_enabled() || !public_ephemeral_active(state).await {
+        return Vec::new();
+    }
+    let mut names = std::collections::HashSet::new();
+    let mut models = Vec::new();
+    for (peer, caps) in state.registry.public_pool_offers().await {
+        if state.router.classify_remote_provider(&peer) == Some(crate::router::PeerTier::PublicPool)
+            && names.insert(public_model_name(&caps))
+        {
+            models.push(caps);
+        }
+    }
+    models
+}
+
+/// The Public Pool model that other apps know by this `public-pool/` name.
+async fn public_model_for_apps(
+    state: &AppState,
+    name: &str,
+) -> Option<crate::registry::ModelCapabilities> {
+    let wanted = ollama_model_name(public_model_alias(name)?);
+    public_models_for_apps(state)
+        .await
+        .into_iter()
+        .find(|caps| ollama_model_name(&caps.model_id).eq_ignore_ascii_case(&wanted))
+}
+
+fn public_model_name(caps: &crate::registry::ModelCapabilities) -> String {
+    format!("{PUBLIC_MODEL_PREFIX}{}", ollama_model_name(&caps.model_id))
 }
 
 /// Only a single explicit false value can disable a supplied restrictive header.
@@ -1183,6 +1278,7 @@ async fn select_chat_route(
 
 async fn route_job(
     state: &AppState,
+    headers: &HeaderMap,
     model: &str,
     local_only: bool,
     requires_tools: bool,
@@ -1209,6 +1305,9 @@ async fn route_job(
             return Err(Box::new(invalid_request_response(TOOL_BACKEND_UNSUPPORTED)));
         }
         return Err(Box::new(refused_response(reason)));
+    }
+    if matches!(&decision.via, RouteVia::PublicPool { .. }) {
+        return Err(Box::new(refused_response(public_pool_refusal(headers))));
     }
     let cid = cid.ok_or_else(|| Box::new(refused_response("model CID resolution failed")))?;
     Ok((decision, cid.to_hex(), resolved))
@@ -2933,6 +3032,7 @@ async fn handle_consumer_status(State(state): State<AppState>, headers: HeaderMa
             "providing_enabled": if tor_socks5_active { false } else { node_cfg.providing_enabled },
             "cluster_enabled": if tor_socks5_active { false } else { node_cfg.cluster_enabled },
             "public_consume_enabled": node_cfg.public_consume_enabled,
+            "public_consume_apps_enabled": node_cfg.public_consume_apps_enabled,
             "public_ephemeral_active": public_ephemeral_active,
             "public_donate_enabled": if tor_socks5_active { false } else { node_cfg.public_donate_enabled },
             "public_donate_cluster_models": !tor_socks5_active && node_cfg.public_donate_cluster_models,
@@ -4816,6 +4916,9 @@ struct SettingsUpdateRequest {
     /// Independent opt-in to consume whole-model text inference from the public community pool.
     #[serde(default)]
     public_consume_enabled: Option<bool>,
+    /// Lets other apps on this computer choose Public Pool models.
+    #[serde(default)]
+    public_consume_apps_enabled: Option<bool>,
     /// Independent opt-in to donate idle whole-model text capacity to the public community pool.
     #[serde(default)]
     public_donate_enabled: Option<bool>,
@@ -4969,6 +5072,9 @@ async fn handle_control_settings(
         if let Some(public_consume) = req.public_consume_enabled {
             cfg.public_consume_enabled = public_consume;
         }
+        if let Some(apps) = req.public_consume_apps_enabled {
+            cfg.public_consume_apps_enabled = apps;
+        }
         if let Some(public_donate) = req.public_donate_enabled {
             cfg.public_donate_enabled = public_donate;
         }
@@ -5096,6 +5202,9 @@ async fn handle_control_settings(
                 if req.public_consume_enabled.is_some() {
                     cfg.public_consume_enabled = prev_cfg.public_consume_enabled;
                 }
+                if req.public_consume_apps_enabled.is_some() {
+                    cfg.public_consume_apps_enabled = prev_cfg.public_consume_apps_enabled;
+                }
                 if req.public_donate_enabled.is_some() {
                     cfg.public_donate_enabled = prev_cfg.public_donate_enabled;
                 }
@@ -5187,6 +5296,7 @@ async fn handle_control_settings(
             "auto_discover_local_models": node_cfg.auto_discover_local_models,
             "providing_enabled": node_cfg.providing_enabled,
             "public_consume_enabled": node_cfg.public_consume_enabled,
+            "public_consume_apps_enabled": node_cfg.public_consume_apps_enabled,
             "public_donate_enabled": if state.tor_socks5_proxy.is_some() { false } else { node_cfg.public_donate_enabled },
             "public_donate_cluster_models": state.tor_socks5_proxy.is_none() && node_cfg.public_donate_cluster_models,
             "public_donate_bridged_capabilities": state.tor_socks5_proxy.is_none() && node_cfg.public_donate_bridged_capabilities,
@@ -6280,22 +6390,16 @@ async fn handle_tags(State(state): State<AppState>) -> Json<TagsResponse> {
         }
         Err(error) => tracing::debug!(%error, "network model catalog unavailable"),
     }
-    if public_active {
-        let public_offers = state.registry.public_pool_offers().await;
-        for (peer, caps) in public_offers {
-            if state.router.classify_remote_provider(&peer)
-                != Some(crate::router::PeerTier::PublicPool)
-            {
-                continue;
-            }
-            if !known.insert(caps.model_cid) {
-                continue;
-            }
-            let mut tag = tag_model_from_caps_with_size(None, &caps);
-            tag.model = caps.model_cid.to_hex();
-            tag.x_lucid_access = Some("public-pool");
-            models.push(tag);
+    for caps in public_models_for_apps(&state).await {
+        if !known.insert(caps.model_cid) {
+            continue;
         }
+        let mut tag = tag_model_from_caps_with_size(None, &caps);
+        // Open WebUI sends back `model`, others `name`: both say where it runs.
+        tag.name = public_model_name(&caps);
+        tag.model.clone_from(&tag.name);
+        tag.x_lucid_access = Some("public-pool");
+        models.push(tag);
     }
     for entry in unconfirmed_remote {
         if known.insert(entry.caps.model_cid) {
@@ -6312,6 +6416,20 @@ async fn handle_show(
     Json(req): Json<ShowRequest>,
 ) -> Response {
     let requested = req.model.or(req.name).unwrap_or_default();
+    if public_model_alias(&requested).is_some() {
+        let caps = if parse_local_only(&headers) {
+            None
+        } else {
+            public_model_for_apps(&state, &requested).await
+        };
+        let Some(caps) = caps else {
+            return unknown_model_response(&requested);
+        };
+        let mut show = show_response_from_caps(&caps);
+        show.capabilities
+            .retain(|capability| !matches!(*capability, "tools" | "vision"));
+        return Json(show).into_response();
+    }
     let installed = resolve_local_installed(&state, &requested).await;
     let virtual_alias = crate::router::is_virtual_chat_alias(&requested);
     let local_only = parse_local_only(&headers);
@@ -6320,6 +6438,7 @@ async fn handle_show(
             .router
             .ready_chat_model(&requested, local_only, false)
             .await
+            .filter(|ready| !matches!(&ready.decision.via, RouteVia::PublicPool { .. }))
         else {
             return busy_response(no_ready_chat_model(local_only));
         };
@@ -7192,15 +7311,15 @@ async fn handle_generate(
     let telemetry_guard = monitor.telemetry.begin("generate", "resolving");
 
     let local_only = parse_local_only(&headers);
-    if parse_public_only(&headers) {
+    if parse_public_only(&headers) || public_model_alias(&model).is_some() {
         telemetry_guard.fail_unresolved("refused");
-        return invalid_request_response("x-lucid-public-only is only supported on chat endpoints");
+        return invalid_request_response(PUBLIC_POOL_CHAT_ONLY);
     }
 
     // Route decision. Refusals short-circuit to 503 without ever
     // touching the worker.
     let (decision, model_cid, resolved) =
-        match route_job(&state, &model, local_only, false, false, true).await {
+        match route_job(&state, &headers, &model, local_only, false, false, true).await {
             Ok(route) => route,
             Err(response) => {
                 telemetry_guard.fail_unresolved("refused");
@@ -7531,25 +7650,19 @@ async fn handle_chat(
     let telemetry_guard = monitor.telemetry.begin("chat", "resolving");
 
     let local_only = parse_local_only(&headers);
-    let public_only = parse_public_only(&headers);
-    let no_public_fallback = parse_no_public_fallback(&headers);
-    if local_only && public_only {
-        telemetry_guard.fail_unresolved("refused");
-        return invalid_request_response(
-            "x-lucid-local-only and x-lucid-public-only cannot both be set",
-        );
-    }
-    if public_only && (uses_tools || uses_images) {
-        telemetry_guard.fail_unresolved("refused");
-        return invalid_request_response(
-            "public-pool requests accept whole-model text-only prompts",
-        );
-    }
+    let public_model =
+        match chosen_public_model(&state, &headers, &model, uses_tools || uses_images) {
+            Ok(public_model) => public_model,
+            Err(reason) => {
+                telemetry_guard.fail_unresolved("refused");
+                return invalid_request_response(reason);
+            }
+        };
 
     // Route decision (M5). Refusals short-circuit to 503 before we
     // build a manifest or touch a worker.
-    let (decision, model_cid, resolved) = if public_only {
-        let (decision, cid) = state.router.route_public_only(&model).await;
+    let (decision, model_cid, resolved) = if let Some(public_model) = public_model {
+        let (decision, cid) = state.router.route_public_only(public_model).await;
         if let RouteVia::Refused { reason } = &decision.via {
             telemetry_guard.fail_unresolved("refused");
             return refused_response(reason);
@@ -7560,16 +7673,18 @@ async fn handle_chat(
         };
         (decision, cid.to_hex(), None)
     } else {
-        match route_job(&state, &model, local_only, uses_tools, uses_images, true).await {
-            Ok((decision, cid, resolved)) => {
-                if no_public_fallback && matches!(&decision.via, RouteVia::PublicPool { .. }) {
-                    telemetry_guard.fail_unresolved("refused");
-                    return refused_response(
-                        "Public pool fallback is disabled for private chats. Select a Public Pool model explicitly to use community inference.",
-                    );
-                }
-                (decision, cid, resolved)
-            }
+        match route_job(
+            &state,
+            &headers,
+            &model,
+            local_only,
+            uses_tools,
+            uses_images,
+            true,
+        )
+        .await
+        {
+            Ok(route) => route,
             Err(response) => {
                 telemetry_guard.fail_unresolved("refused");
                 return *response;
@@ -8056,15 +8171,14 @@ async fn run_embedding(
     input: Vec<String>,
 ) -> Result<EmbedOutcome, Box<Response>> {
     let local_only = parse_local_only(headers);
-    if parse_public_only(headers) {
-        return Err(Box::new(invalid_request_response(
-            "x-lucid-public-only is only supported on chat endpoints",
-        )));
+    if parse_public_only(headers) || public_model_alias(model).is_some() {
+        return Err(Box::new(invalid_request_response(PUBLIC_POOL_CHAT_ONLY)));
     }
 
     // Route decision. Refusals short-circuit to 503 before we build a
     // manifest or touch a worker — identical to handle_chat.
-    let (decision, model_cid, _) = route_job(state, model, local_only, false, false, false).await?;
+    let (decision, model_cid, _) =
+        route_job(state, headers, model, local_only, false, false, false).await?;
     let routed_via = public_routed_via_for_router(&state.router, &decision);
     let route_explanation = public_route_explanation(&decision.explanation);
     tracing::info!(

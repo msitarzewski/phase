@@ -353,22 +353,20 @@ pub(super) async fn handle_chat_completions(
     let stream_mode = job.stream;
     let telemetry_guard = monitor.telemetry.begin("chat", "resolving");
     let local_only = parse_local_only(&headers);
-    let public_only = parse_public_only(&headers);
-    let no_public_fallback = parse_no_public_fallback(&headers);
-    if local_only && public_only {
-        telemetry_guard.fail_unresolved("refused");
-        return bad_request("x-lucid-local-only and x-lucid-public-only cannot both be set");
-    }
-    if public_only && (uses_tools || uses_images) {
-        telemetry_guard.fail_unresolved("refused");
-        return bad_request("public-pool requests accept whole-model text-only prompts");
-    }
+    let public_model =
+        match chosen_public_model(&state, &headers, &model, uses_tools || uses_images) {
+            Ok(public_model) => public_model,
+            Err(reason) => {
+                telemetry_guard.fail_unresolved("refused");
+                return bad_request(reason);
+            }
+        };
 
-    let (decision, cid, resolved) = if public_only {
+    let (decision, cid, resolved) = if let Some(public_model) = public_model {
         let (decision, cid) = state
             .router
             .route_public_turn(
-                &model,
+                public_model,
                 parse_public_turn(&headers),
                 parse_truthy_header(&headers, HEADER_PUBLIC_TURN_CONTINUES),
             )
@@ -377,10 +375,11 @@ pub(super) async fn handle_chat_completions(
     } else {
         let (decision, cid, resolved) =
             select_chat_route(&state, &model, local_only, uses_tools, uses_images).await;
-        if no_public_fallback && matches!(&decision.via, RouteVia::PublicPool { .. }) {
+        if matches!(&decision.via, RouteVia::PublicPool { .. }) {
             telemetry_guard.fail_unresolved("refused");
-            return busy_openai_error(
-                "Public pool fallback is disabled for private chats. Select a Public Pool model explicitly to use community inference.",
+            return openai_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                public_pool_refusal(&headers),
             );
         }
         (decision, cid, resolved)
@@ -815,6 +814,26 @@ pub(super) async fn handle_models(
     axum::extract::Query(query): axum::extract::Query<ModelListQuery>,
 ) -> Response {
     if let Some(model) = query.model {
+        if public_model_alias(&model).is_some() {
+            if let Err(reason) = chosen_public_model(&state, &headers, &model, false) {
+                return bad_request(reason);
+            }
+            let Some(caps) = public_model_for_apps(&state, &model).await else {
+                return busy_openai_error(no_ready_chat_model(false));
+            };
+            let name = public_model_name(&caps);
+            let data = serde_json::json!([{
+                "id": name,
+                "object": "model",
+                "created": caps.advertised_at / 1_000,
+                "owned_by": "lucid",
+                "context_length": caps.context_length,
+                "max_output_tokens": MAX_REMOTE_MAX_TOKENS.min(caps.context_length),
+                "tools": false,
+                "vision": false,
+            }]);
+            return Json(serde_json::json!({"object": "list", "data": data})).into_response();
+        }
         if crate::registry::normalize_model_alias(&model).is_err() {
             return bad_request("invalid model name");
         }
@@ -823,6 +842,7 @@ pub(super) async fn handle_models(
             .router
             .ready_chat_model(&model, local_only, false)
             .await
+            .filter(|ready| !matches!(&ready.decision.via, RouteVia::PublicPool { .. }))
         else {
             return busy_openai_error(no_ready_chat_model(local_only));
         };
@@ -902,6 +922,11 @@ pub(super) async fn handle_models(
                 caps.supports_vision(),
             ),
         );
+    }
+    for caps in public_models_for_apps(&state).await {
+        caps_by_digest
+            .entry(format!("sha256:{}", caps.model_cid.to_hex()))
+            .or_insert((caps.context_length.max(1), false, false));
     }
     let Json(tags) = handle_tags(State(state)).await;
     let data = tags

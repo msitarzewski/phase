@@ -29,6 +29,20 @@ Open WebUI `v0.12.3+` features—including native `tools` / `tool_choice`, `thin
 > [!NOTE]
 > **Per-client reply length (`num_predict` / `max_tokens`):** Each client sends its own output limit differently—LUCID Desktop defaults to `4096` (configurable `1K`–`16K` locally when Context Window is `32K+`, automatically capped to the room left in the window, with a one-click **Continue** notice on length stops), Pi/OpenCode configure `maxTokens` per model, and Open WebUI omits `num_predict` by default. Whenever a client omits a token cap, LUCID defaults to **`4096` tokens** (rather than `llama.cpp`'s unbounded default or a tiny 512-token cutoff). Local / Trusted Circle requests accept up to **`16384`** tokens (bounded by `policy.toml`'s `max_tokens_ceiling`), while relayed remote peer requests and inbound remote admission remain strictly capped at **`8192`** tokens across both Ollama and OpenAI endpoints. To request longer replies in Open WebUI, open **Chat Controls → Advanced Params → `num_predict`**.
 
+## Use Public Pool models in another app
+
+Other apps use only this computer and your Trusted Circle until you decide otherwise. To let them chat with community models:
+
+1. In LUCID Desktop, open **Settings → General** and turn on **Use Public Community Pool**.
+2. Turn on **Let other apps use the Public Pool**. For `lucidd` on its own, set `public_consume_enabled = true` and `public_consume_apps_enabled = true` in `node.toml`.
+3. In your app, pick a model whose name starts with `public-pool/`.
+
+> [!WARNING]
+> A volunteer's computer runs these models and can read everything your app sends to them. Do not use them for private text.
+
+- A plain model name or `"model": "auto"` never goes to the Public Pool. If only the Public Pool could answer, LUCID refuses the request and says why.
+- Public Pool models answer plain chat only. Turn off tools and images for them. Coding agents need tools, so use a model on your own computer or in your Trusted Circle.
+
 ## Launch a coding agent from the terminal
 
 With LUCID Desktop or `lucidd` running, use:
@@ -61,7 +75,8 @@ Send `"model": "auto"` or `"model": "lucid"` to Ollama chat, generate, or show,
 or OpenAI chat completions. A real local model with that name wins.
 Otherwise LUCID starts with a warm on-device chat model, then checks other
 ready local models and trusted-circle slice plans. When no local route is ready
-and peer routing is allowed, LUCID checks authorized network providers. An
+and peer routing is allowed, LUCID checks your Trusted Circle. It never picks a
+Public Pool model. An
 exact remote match takes precedence within that fallback. Within each group,
 LUCID prefers tool support, then a larger context window, then sorts by alias.
 It returns the selected alias in `model` and `X-Lucid-Resolved-Model`. If no

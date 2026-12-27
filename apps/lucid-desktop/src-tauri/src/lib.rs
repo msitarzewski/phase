@@ -1223,6 +1223,10 @@ struct SettingsPatch {
     providing_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     public_consume_enabled: Option<bool>,
+    /// Lets other apps on this computer choose Public Pool models. Off unless
+    /// explicitly enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    public_consume_apps_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     public_donate_enabled: Option<bool>,
     /// Advertise this coordinator's pooled cluster model on the Public Pool
@@ -6230,6 +6234,11 @@ mod tests {
         assert_eq!(
             parse(public_pool.clone()).daemon_payload().unwrap(),
             Some(public_pool)
+        );
+        let public_apps = json!({"public_consume_apps_enabled": true});
+        assert_eq!(
+            parse(public_apps.clone()).daemon_payload().unwrap(),
+            Some(public_apps)
         );
         let auto_discover = json!({
             "auto_discover_local_models": true

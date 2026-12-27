@@ -10,7 +10,9 @@ use std::{
 
 use anyhow::{bail, Context, Result};
 use clap::Args;
-use lucidd::ollama::{HEADER_LOCAL_ONLY, HEADER_LUCID_SERVER, HEADER_RESOLVED_MODEL};
+use lucidd::ollama::{
+    HEADER_LOCAL_ONLY, HEADER_LUCID_SERVER, HEADER_RESOLVED_MODEL, PUBLIC_MODEL_PREFIX,
+};
 use reqwest::{Client, StatusCode, Url};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -120,6 +122,9 @@ async fn detect_endpoint(client: &Client, endpoint: Option<&str>) -> Result<Url>
 }
 
 async fn preflight(client: &Client, base: &Url, args: &LaunchArgs) -> Result<ReadyModel> {
+    if args.model.starts_with(PUBLIC_MODEL_PREFIX) {
+        bail!("--model cannot be a Public Pool model. Choose a model on this computer or in your Trusted Circle");
+    }
     let mut request = client
         .get(base.join("v1/models")?)
         .query(&[("model", &args.model)]);

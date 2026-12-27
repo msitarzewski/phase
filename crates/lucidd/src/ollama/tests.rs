@@ -1506,6 +1506,10 @@ struct CollectedResponse {
 }
 
 impl CollectedResponse {
+    fn text(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(&self.body)
+    }
+
     fn json(&self) -> serde_json::Value {
         serde_json::from_slice(&self.body).expect("JSON body")
     }
@@ -4792,7 +4796,7 @@ async fn settings_validation_or_persistence_failure_discards_prepared_public_tra
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn public_pool_catalog_excludes_private_dht_models_and_preserves_public_pool_flag() {
+async fn public_pool_models_reach_other_apps_only_by_name_and_with_consent() {
     use crate::registry::{DhtTransport, ModelCapabilities, ModelCid, ModelRegistry};
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -4923,7 +4927,10 @@ async fn public_pool_catalog_excludes_private_dht_models_and_preserves_public_po
         valid_until: now_ms + 300_000,
     };
     let private_caps = sample_caps("private-dht-only:latest", 71);
-    let public_caps = sample_caps("public-shared:latest", 72);
+    let public_caps = ModelCapabilities {
+        context_length: 32_768,
+        ..sample_caps("public-shared:latest", 72)
+    };
     provider_registry
         .advertise_loaded(private_caps.clone())
         .await
@@ -5026,26 +5033,170 @@ async fn public_pool_catalog_excludes_private_dht_models_and_preserves_public_po
     assert_eq!(public_entry["public_pool"], serde_json::json!(true));
     assert_eq!(public_entry["can_request"], serde_json::json!(true));
 
-    // 2. /api/tags must classify `public-shared:latest` as "public-pool", never
-    //    shadowing it as "access_not_confirmed".
-    let tags_resp = send_with_bearer(&app, Method::GET, "/api/tags", None, None).await;
-    assert_eq!(tags_resp.status, StatusCode::OK);
-    let tags = tags_resp.json()["models"].as_array().unwrap().clone();
-    let public_tag = tags
-        .iter()
-        .find(|m| m["name"].as_str() == Some("public-shared:latest"))
-        .expect("public-shared:latest must appear in /api/tags");
-    assert_eq!(
-        public_tag["x_lucid_access"],
-        serde_json::json!("public-pool"),
-        "public model in /api/tags must carry x_lucid_access=public-pool: {public_tag:?}"
-    );
-    assert!(
-        !tags
+    // 2. Other apps see no Public Pool model, and reach none, until the user lets them.
+    let names = |list: &CollectedResponse, key: &str, name: &str| {
+        list.json()[key]
+            .as_array()
+            .unwrap()
             .iter()
-            .any(|m| m["name"].as_str() == Some("private-dht-only:latest")),
-        "private DHT model from a public-pool peer must not leak into /api/tags: {tags:?}"
+            .map(|m| m[name].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let tags = send_with_bearer(&app, Method::GET, "/api/tags", None, None).await;
+    assert_eq!(names(&tags, "models", "name"), Vec::<String>::new());
+    let list = send_with_bearer(&app, Method::GET, "/v1/models", None, None).await;
+    assert_eq!(names(&list, "data", "id"), Vec::<String>::new());
+
+    let chat = |path: &'static str, model: &str, extra: serde_json::Value| {
+        let mut body = serde_json::json!({
+            "model": model,
+            "messages": [{"role": "user", "content": "private words"}],
+            "stream": false,
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let app = app.clone();
+        async move { send_with_bearer(&app, Method::POST, path, None, Some(body)).await }
+    };
+    let none = serde_json::json!({});
+    let public_name = "public-pool/public-shared:latest";
+    let chats = ["/api/chat", "/v1/chat/completions"];
+    let cid = public_caps.model_cid.to_hex();
+    for path in chats {
+        let reply = chat(path, public_name, none.clone()).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+        assert!(reply.text().contains("turned off for other apps"));
+        // A plain name, an exact ID or "auto" never falls back to a stranger.
+        for model in ["public-shared:latest", "auto", cid.as_str()] {
+            let reply = chat(path, model, none.clone()).await;
+            assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{model}");
+            assert!(
+                reply.text().contains("did not choose it"),
+                "{path} {model}: {}",
+                reply.text()
+            );
+        }
+    }
+
+    let enabled = send_with_bearer(
+        &app,
+        Method::POST,
+        "/api/lucid/settings",
+        Some(&token),
+        Some(serde_json::json!({"public_consume_apps_enabled": true})),
+    )
+    .await;
+    assert_eq!(enabled.status, StatusCode::OK);
+    assert_eq!(enabled.json()["public_consume_apps_enabled"], true);
+
+    // 3. Now both lists name it as public, and never leak the private DHT model.
+    let tags = send_with_bearer(&app, Method::GET, "/api/tags", None, None).await;
+    assert_eq!(names(&tags, "models", "name"), [public_name]);
+    assert_eq!(names(&tags, "models", "model"), [public_name]);
+    assert_eq!(tags.json()["models"][0]["x_lucid_access"], "public-pool");
+    let list = send_with_bearer(&app, Method::GET, "/v1/models", None, None).await;
+    assert_eq!(names(&list, "data", "id"), [public_name]);
+    let entry = &list.json()["data"][0];
+    assert_eq!(entry["context_length"], 32_768);
+    assert_eq!(entry["tools"], false);
+    let show = send_with_bearer(
+        &app,
+        Method::POST,
+        "/api/show",
+        None,
+        Some(serde_json::json!({"model": public_name})),
+    )
+    .await;
+    assert_eq!(show.status, StatusCode::OK);
+    assert_eq!(
+        show.json()["capabilities"],
+        serde_json::json!(["completion"])
     );
+
+    // 4. The switch does not bring the fallback back, and tools get a clear answer.
+    let tools = serde_json::json!({"tools": [{
+        "type": "function",
+        "function": {"name": "read_file", "parameters": {"type": "object", "properties": {}}},
+    }]});
+    for path in chats {
+        for model in ["public-shared:latest", "auto", cid.as_str()] {
+            let reply = chat(path, model, none.clone()).await;
+            assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{model}");
+            assert!(
+                reply.text().contains("did not choose it"),
+                "{}",
+                reply.text()
+            );
+        }
+        let reply = chat(path, public_name, tools.clone()).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+        assert!(reply.text().contains("Turn off tools"), "{}", reply.text());
+        // Chosen by name, it is routed to the volunteer (unreachable here).
+        let reply = chat(path, public_name, none.clone()).await;
+        assert!(reply.status.is_server_error());
+        assert!(
+            !reply.text().contains("did not choose it"),
+            "{}",
+            reply.text()
+        );
+    }
+    for (path, body) in [
+        (
+            "/api/generate",
+            serde_json::json!({"model": public_name, "prompt": "hi"}),
+        ),
+        (
+            "/api/embed",
+            serde_json::json!({"model": public_name, "input": "hi"}),
+        ),
+    ] {
+        let reply = send_with_bearer(&app, Method::POST, path, None, Some(body)).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{path}");
+        assert!(reply.text().contains("chat requests only"));
+    }
+    let reply = send_with_bearer(
+        &app,
+        Method::POST,
+        "/api/generate",
+        None,
+        Some(serde_json::json!({"model": "public-shared:latest", "prompt": "hi"})),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(reply.text().contains("did not choose it"));
+    let path = format!("/v1/models?model={public_name}");
+    let ready = send_with_bearer(&app, Method::GET, &path, None, None).await;
+    assert_eq!(ready.status, StatusCode::OK);
+    assert_eq!(names(&ready, "data", "id"), [public_name]);
+    assert_eq!(ready.json()["data"][0]["context_length"], 32_768);
+    assert_eq!(ready.json()["data"][0]["tools"], false);
+    let path = "/v1/models?model=public-pool/not-offered";
+    let ready = send_with_bearer(&app, Method::GET, path, None, None).await;
+    assert_eq!(ready.status, StatusCode::SERVICE_UNAVAILABLE);
+    let ready = send_with_bearer(&app, Method::GET, "/v1/models?model=auto", None, None).await;
+    assert_eq!(ready.status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[test]
+fn a_public_model_name_is_recognised_only_by_its_prefix() {
+    assert_eq!(
+        public_model_alias("public-pool/qwen:latest"),
+        Some("qwen:latest")
+    );
+    assert_eq!(public_model_alias("Public-Pool/qwen"), Some("qwen"));
+    for model in [
+        "qwen",
+        "public-pool",
+        "public-pool-qwen",
+        "auto",
+        "",
+        "é/qwen",
+    ] {
+        assert_eq!(public_model_alias(model), None, "{model}");
+    }
+    // No real model can take such a name.
+    assert!(crate::registry::normalize_model_alias("public-pool/qwen").is_err());
 }
 
 #[tokio::test]

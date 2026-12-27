@@ -2478,6 +2478,7 @@
       providing_enabled?: boolean;
       cluster_enabled?: boolean;
       public_consume_enabled?: boolean;
+      public_consume_apps_enabled?: boolean;
       public_donate_enabled?: boolean;
       public_donate_cluster_models?: boolean;
       public_donate_bridged_capabilities?: boolean;
@@ -7140,6 +7141,32 @@
                   {overview.status.public_consume_enabled ? "On" : "Off"}
                 </button>
               </div>
+              {#if overview.status.public_consume_enabled}
+                <div class="divider"></div>
+                <div class="toggle-row">
+                  <div>
+                    <div class="row-label" id="public-apps-label">Let other apps use the Public Pool</div>
+                    <div class="row-help">
+                      Apps such as Open WebUI then also list community models, with names that start with <span class="mono">public-pool/</span>. A volunteer's computer can read what you send to those models. When this is off, other apps only use this computer and your Trusted Circle.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    aria-labelledby="public-apps-label"
+                    aria-pressed={overview.status.public_consume_apps_enabled === true}
+                    disabled={busy}
+                    onclick={() =>
+                      handleTogglePolicy(
+                        { public_consume_apps_enabled: !overview?.status.public_consume_apps_enabled },
+                        overview?.status.public_consume_apps_enabled
+                          ? "Other apps can't use the Public Pool"
+                          : "Other apps can use the Public Pool"
+                      )}
+                  >
+                    {overview.status.public_consume_apps_enabled ? "On" : "Off"}
+                  </button>
+                </div>
+              {/if}
               {#if !clientOnlyMode}
                 <div class="row-help">
                   Contributing this computer to the Public Pool is in
