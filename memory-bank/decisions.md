@@ -1290,6 +1290,28 @@ Enabling zero-friction public access ("download LUCID or open the web chat and s
 
 ---
 
+### 2026-12-26: Web chat pictures load from their source, and LUCID does not filter them
+
+**Status**: Principle accepted by the user; the feature is parked and no code is written.
+
+**Context**: Visitors to the web chat may ask to see a picture. Sending pictures through our gateways would put what people look for on our servers.
+
+**Decision**:
+- The visitor's browser loads pictures straight from the source, never through a LUCID gateway.
+- LUCID does not censor. Where a source offers safe search, it is the visitor's choice.
+- The page says plainly that the source sees the visitor, and that chat text passes through a LUCID gateway and a volunteer's computer.
+- Wikipedia is the first source, because it needs no key.
+
+**Alternatives Considered**:
+1. A picture proxy on the gateways — rejected by the user.
+2. Always-on strict filtering — rejected by the user.
+
+**Consequences**: The page's CSP must allow each picture source by name. Each source sees the visitor's address.
+
+**References**: [261226_v0310-release-and-web-chat.md](tasks/2026-12/261226_v0310-release-and-web-chat.md).
+
+---
+
 ## Superseded Decisions
 
 - The 2026-05-29 separate-process requirement is superseded for first-party LUMEN integration by the 2026-12-06 ADR above. Its workload-domain separation and standalone compatibility goals remain valid.

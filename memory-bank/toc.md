@@ -1,6 +1,6 @@
 # Table of Contents: Phase Memory Bank
 
-**Last Updated**: 2026-12-10
+**Last Updated**: 2026-12-26
 **Version**: 1.0
 
 ---
@@ -235,6 +235,17 @@ What was accomplished
 
 | Task | Status | File |
 |---|---|---|
+| `v0.3.10`: local-network model loading, GPU order, web chat fixes | ✅ Released (`ad59430`) | [261226_v0310-release-and-web-chat.md](./tasks/2026-12/261226_v0310-release-and-web-chat.md) |
+| Scott Converse's PRs merged, hardening, Phase Boot ops | ✅ Merged (`8cf9eeb`) | [261224_prs-merged-and-hardening.md](./tasks/2026-12/261224_prs-merged-and-hardening.md) |
+| `v0.3.9` release and live Phase Boot mirrors | ✅ Released (`3054b66`) | [261222_v039-release-and-live-phase-boot-mirrors.md](./tasks/2026-12/261222_v039-release-and-live-phase-boot-mirrors.md) |
+| Opt-in "Discover for me" engines and models | ✅ Merged (`34ce844`) | [261221_discover-for-me-engines-models.md](./tasks/2026-12/261221_discover-for-me-engines-models.md) |
+| Mistral 5 Nano, keep-warm and pairing wave | ✅ Merged (`ae9d472`) | [261219_v039-mistral5-keepwarm-pairing-wave.md](./tasks/2026-12/261219_v039-mistral5-keepwarm-pairing-wave.md) |
+| Phase Boot 2027 wave | ✅ Merged (`993e3d2`) | [261214_phase-boot-2027-wave.md](./tasks/2026-12/261214_phase-boot-2027-wave.md) |
+| Phase Boot step 3: kexec, UEFI, DHT | See record | [261213_phase-boot-step3-kexec-uefi-dht.md](./tasks/2026-12/261213_phase-boot-step3-kexec-uefi-dht.md) |
+| `v0.3.1` onboarding and web hardening | See record | [261210_v031-onboarding-web-hardening-and-auto-lb.md](./tasks/2026-12/261210_v031-onboarding-web-hardening-and-auto-lb.md) |
+| `v0.2.0` hardening and LUMEN downloads | See record | [261208_v020-hardening-lumen-curated-downloads-and-e2e.md](./tasks/2026-12/261208_v020-hardening-lumen-curated-downloads-and-e2e.md) |
+| Public access, three waves | See record | [261208_public-access-3waves.md](./tasks/2026-12/261208_public-access-3waves.md) |
+| Four lanes: context, LUMEN, PLASM, Phase Boot | See record | [261206_four-lane-context-lumen-plasm-boot.md](./tasks/2026-12/261206_four-lane-context-lumen-plasm-boot.md) |
 | First live 81 GB 3-GPU DeepSeek-V4-Flash sharding, pool-aware Desktop UI, idle unload, & transport tuning | ✅ Verified (`Run #16`, `7b0f59a`) | [261201_three-gpu-deepseek-pool-sharding-and-hig.md](./tasks/2026-12/261201_three-gpu-deepseek-pool-sharding-and-hig.md) |
 
 **Monthly Summary**: [tasks/2026-12/README.md](./tasks/2026-12/README.md)
@@ -378,7 +389,7 @@ What was accomplished
 ## Memory Bank Statistics
 
 **Total Files**: Living Memory Bank; use this TOC and `rg --files memory-bank` rather than a stale manual count
-**Last Updated**: 2026-12-08
+**Last Updated**: 2026-12-26
 **Coverage**:
 - ✅ Project vision and goals (projectbrief.md)
 - ✅ Architecture patterns (systemPatterns.md) - updated with Phase Boot patterns

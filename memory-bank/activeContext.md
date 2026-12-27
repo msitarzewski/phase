@@ -1,12 +1,26 @@
 # Active Context: Current Sprint
 
-**Last Updated**: 2026-12-24
-**Sprint**: **Post-`v0.3.9` Community PRs (`#24`/`#25`/`#26`/`#28`/`#29`), Tri-Model Hardening (`8cf9eeb`), Zero-Touch Phase Boot Ops (`16bb7d9`) & Site/README Refresh**
-**Status**: **`LUCID v0.3.9` (`3054b66`) is live on GitHub Releases (`13` assets) with BOTH Phase Boot production mirrors (`https://boot.phasebased.net` + `https://eu.boot.phasebased.net`) live and fully automated end-to-end (`16bb7d9`: Keychain + encrypted iCloud backup + daily `launchd` auto-maintainer + daily GitHub Actions + Hermes watchdog on `pipx` + quarterly Calendar failsafe). All 5 of Scott's rebuilt PRs (`#24`, `#25`, `#26`, `#28`, `#29`) are approved and squash-merged onto `main` after tri-model re-audit, hardened in `8cf9eeb` (**6/6 CI green**, **887/887** `lucidd`, **90/90** `phase-net`), and `README.md` + `phasebased.net` (`site/` + `llms.txt`) are refreshed to `v0.3.9`.**
+**Last Updated**: 2026-12-26
+**Sprint**: **After `v0.3.10`: clear the security and maintenance queue, then decide how outside apps may use the Public Pool**
+**Status**: **`LUCID v0.3.10` (`ad59430`) is live on GitHub Releases, both web chat gateways and the four home machines. PRs `#30`–`#42` are merged, CI is green on `main` (`4639964`), and only PR `#21` is open.**
 
 ---
 
 ## Current Focus
+
+### `LUCID v0.3.10`, Local-Network Model Loading & Web Chat Fixes (`da21d89` → `4639964`, 2026-12-25 → 2026-12-26)
+
+- **Task Record:** [261226_v0310-release-and-web-chat.md](tasks/2026-12/261226_v0310-release-and-web-chat.md)
+- **Shared models:** helpers load slices over the local network (`#30`), say when they are in use (`#31`), and fill in the order the user sets (`#35`, `cluster_gpu_order`). Split models draft repeated text with `ngram-simple` (`#34`).
+- **Chat:** follow-ups search for the right subject (`#37`), every chat knows what LUCID is and where it runs (`#39`), and Desktop loads MCP tools on demand (`#38`).
+- **Release:** Linux bundles start on Debian 12 and Ubuntu 22.04 (`#36`, `#40`).
+- **Next Active Tracks:**
+  1. Managed Node.js `24.24.0` security update (issue `#22`).
+  2. Triage of Scott Converse's private report.
+  3. PR `#21`, redone on the current installer with credit to Lamar Greene.
+  4. Web chat search for long names; gateway log settings and wording in the setup guide.
+  5. Undecided: Public Pool access for outside apps (Open WebUI works for plain chat; coding agents are refused because they send tools).
+- **Parked:** pictures in web chat.
 
 ### Community PRs Merged, Tri-Model Hardening & Zero-Touch Phase Boot Ops (`16bb7d9` → `8cf9eeb`, 2026-12-23 → 2026-12-24)
 
@@ -14,7 +28,7 @@
 - **Zero-Touch Phase Boot Ops (`16bb7d9`, `e533620`):** Synced `scripts/setup-cloud-relay.sh` (`phase-boot-mirror` static user + `0600` `/etc/phase-boot/private/time.pem`), added `boot/scripts/sign-release.py check-mirrors`, wired daily public-key-only `check-phase-boot-mirrors` into `.github/workflows/runtime-maintenance.yml` (run `51384279166` green), moved private keys to macOS Keychain + encrypted iCloud Drive backup (plaintext PEMs scrubbed), installed daily `launchd` auto-maintainer (`net.phasebased.phase-boot-ops`), Hermes watchdog on `pipx`, and quarterly Calendar failsafe.
 - **PRs `#24`, `#25`, `#26`, `#28`, `#29` Merged & Hardened (`67911b4` → `8cf9eeb`):** Re-audited across AGY, Codex GPT-6.3-Astra, and Claude Opus 5.6; directed Scott's 5 private security findings from withdrawn `#27` to GitHub Private Vulnerability Reporting; squash-merged all 5 PRs; shipped `8cf9eeb` (off-driver `mpsc::channel(64)` in `PeerRepublisher`, `dht_publish_gate` + `request_public_catalog_refresh()` in `set_local_fit_limit`, queued-inbound fit re-check, same-ms `SignedCatalog` `>=`, `"busy"` word boundary, strictly bounded `run_bounded_command` pipe drain, bounded fallback RPC kill wait — **6/6 CI green** on `51524467888`).
 - **Website & README Refresh:** Updated `README.md`, `site/pages/index.html`, `site/pages/research.html`, `site/help/install.md`, and `scripts/build_site.py` (`llms.txt`/`llms-full.txt`) to `v0.3.9`, `llama.cpp b13526`, Intel Mac, full MCP `2026-07-28`, and live Phase Boot US/EU mirrors.
-- **Next Active Tracks:** Watch for Scott's GitHub PVR advisory from `#27`; next feature release (`v0.3.10` / `v0.4.0`) carrying the merged Windows/fit/re-announce/failover improvements; Cross-Gateway Load Heartbeats; Phase Boot Secure Boot UKI signing enrollment & bare-metal ARM64.
+- **Tracks left open then:** Cross-Gateway Load Heartbeats; Phase Boot Secure Boot UKI signing enrollment & bare-metal ARM64.
 
 ### `LUCID v0.3.9` Stable Release & Live Phase Boot Mirrors (`3ee48af` → `3054b66`, 2026-12-22)
 
