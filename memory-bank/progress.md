@@ -1,12 +1,18 @@
 # Progress: Phase Open MVP + Phase Core + LUCID
 
-**Last Updated**: 2026-12-24
-**Version**: 1.0 (MVP) + phase-core M1-M8 + LUCID v0.1/v0.1.1 + LUCID `v0.2.0` + LUCID `v0.3.0` + LUCID `v0.3.1` + LUCID `v0.3.2` + LUCID `v0.3.3` + LUCID `v0.3.4` + LUCID `v0.3.5` + LUCID `v0.3.6` + LUCID `v0.3.7` + LUCID `v0.3.8` + **LUCID `v0.3.9` Stable (`3054b66`) + Zero-Touch Phase Boot Ops (`16bb7d9`) + Community PRs & Hardening (`8cf9eeb`)**
-**Phase**: **`LUCID v0.3.9` (`3054b66`) is live on GitHub Releases, BOTH Phase Boot mirrors (`boot.phasebased.net` + `eu.boot.phasebased.net`) are live and autonomously maintained (`16bb7d9`), all 5 rebuilt community PRs (`#24`/`#25`/`#26`/`#28`/`#29`) are merged and hardened (`8cf9eeb`, **6/6 CI green**, **887/887** `lucidd`, **90/90** `phase-net`), and `README.md` + `phasebased.net` are refreshed to `v0.3.9`.** Next tracks: review Scott's incoming GitHub PVR advisory from withdrawn `#27`, cut next point release with the Windows/fit/re-announce/failover fixes, Cross-Gateway Load Heartbeats, and Phase Boot Secure Boot UKI signing enrollment. Full benchmark trend lives in [fleet-progress-report.md](releases/lucid-v0.2/fleet-progress-report.md).
+**Last Updated**: 2026-12-26
+**Version**: 1.0 (MVP) + phase-core M1-M8 + LUCID v0.1/v0.1.1 + LUCID `v0.2.0` + LUCID `v0.3.0` + LUCID `v0.3.1` + LUCID `v0.3.2` + LUCID `v0.3.3` + LUCID `v0.3.4` + LUCID `v0.3.5` + LUCID `v0.3.6` + LUCID `v0.3.7` + LUCID `v0.3.8` + LUCID `v0.3.9` + **LUCID `v0.3.10` Stable (`ad59430`)**
+**Phase**: **`LUCID v0.3.10` (`ad59430`) is live on GitHub Releases, both web chat gateways and the four home machines. Both Phase Boot mirrors stay live and maintain themselves. `main` is at `4639964` with CI green.**
 
 ---
 
 ## Major Deliverables
+
+### `LUCID v0.3.10`: Local-Network Model Loading, GPU Order & Web Chat Fixes (`da21d89` → `4639964`, 2026-12-25 → 2026-12-26)
+
+- **Shared models:** slices load over the local network with per-helper, per-range access (`#30`), helpers report "in use" (`#31`), the user sets the GPU order (`#35`), split models use `ngram-simple` drafting (`#34`), draft heads are not offered as models (`#32`), and "thermal limit off" lasts (`#33`).
+- **Chat:** follow-up web searches name their subject and stay with one volunteer (`#37`), every chat knows what it is and where it runs (`#39`), Desktop loads MCP tools on demand (`#38`).
+- **Release & operations:** Linux bundles start on Debian 12 and Ubuntu 22.04 (`#36`, `#40`); released with 13 assets and deployed everywhere. Gateway connection-error logs no longer include visitor addresses or request headers. See [261226 task record](tasks/2026-12/261226_v0310-release-and-web-chat.md).
 
 ### Zero-Touch Phase Boot Ops, Community PRs (`#24`/`#25`/`#26`/`#28`/`#29`) & Tri-Model Hardening (`16bb7d9` → `8cf9eeb`, 2026-12-23 → 2026-12-24)
 

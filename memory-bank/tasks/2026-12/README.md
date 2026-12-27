@@ -2,6 +2,14 @@
 
 ## Tasks Completed
 
+### 2026-12-26: `LUCID v0.3.10` Released — Local-Network Model Loading, GPU Order & Web Chat Fixes (`da21d89` → `4639964`)
+
+- **13 PRs merged (`#30`–`#42`)**, the fixes and features reviewed by Gemini 4 Neon, GPT-6.3 Astra and Claude; released with 13 assets and deployed to both web chat gateways and the four home machines.
+- **Shared models:** slices load over the local network, helpers say when they are in use, the user sets the GPU order, and split models draft repeated text.
+- **Chat:** follow-ups search for the right subject, every chat knows what LUCID is, and Desktop loads MCP tools on demand.
+- **Operations:** gateway connection-error logs no longer include visitor addresses or request headers.
+- **See:** [261226_v0310-release-and-web-chat.md](./261226_v0310-release-and-web-chat.md).
+
 ### 2026-12-24: Community PRs `#24`/`#25`/`#26`/`#28`/`#29` Merged, Tri-Model Hardening (`8cf9eeb`), Zero-Touch Phase Boot Ops (`16bb7d9`) & Website/README Refresh
 
 - **Zero-Touch Phase Boot Ops Automation (`16bb7d9`, `e533620`):** Synced `scripts/setup-cloud-relay.sh` to the static `phase-boot-mirror` user + `0600` `/etc/phase-boot/private/time.pem` layout (`shellcheck -S error` clean); added `check-mirrors` live cryptographic verifier + loopback HTTP tests to `boot/scripts/sign-release.py`; added daily public-key-only `check-phase-boot-mirrors` dead-man's switch to `.github/workflows/runtime-maintenance.yml` (run `51384279166` 2/2 green); migrated private keys into macOS Keychain + encrypted iCloud Drive backup (plaintext PEMs scrubbed); installed daily `launchd` auto-maintainer (`net.phasebased.phase-boot-ops`), silent-when-healthy Hermes watchdog on `pipx`, and quarterly Calendar failsafe audit.
