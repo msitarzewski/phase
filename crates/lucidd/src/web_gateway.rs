@@ -35,6 +35,13 @@ use tokio::{
 };
 
 const HTML: &str = include_str!("../assets/web_gateway.html");
+/// Stands in [`HTML`] for the gateway's own address: link previews and search
+/// engines need full URLs, and anyone can host a gateway on their own domain.
+const ORIGIN_PLACEHOLDER: &str = "__ORIGIN__";
+const LLMS_TXT: &str = include_str!("../assets/web_gateway_llms.txt");
+const ROBOTS_TXT: &str = "User-agent: *\nAllow: /\n";
+const SHARE_CARD_PATH: &str = "/assets/share-card.png";
+const SHARE_CARD_PNG: &[u8] = include_bytes!("../assets/share-card.png");
 /// Opt-in "Enhanced (Local GPU)" co-pilot runtime. `/` frames it (hidden,
 /// same-origin) only after the user explicitly enables it; it is the only page
 /// allowed to run WebAssembly or reach the pinned third-party origins below.
@@ -1068,7 +1075,9 @@ pub fn build_web_gateway_router(state: WebGatewayState) -> Router {
     .expect("valid static CSP");
     let request_timeout = state.config.request_timeout;
     Router::new()
-        .route("/", get(|| async { Html(HTML) }))
+        .route("/", get(page))
+        .route("/llms.txt", get(|| async { LLMS_TXT }))
+        .route("/robots.txt", get(|| async { ROBOTS_TXT }))
         .route(
             ENHANCED_COPILOT_PATH,
             get(|| async { Html(ENHANCED_COPILOT_HTML) }),
@@ -1081,6 +1090,7 @@ pub fn build_web_gateway_router(state: WebGatewayState) -> Router {
             "/assets/icon-light.png",
             get(|| async { png_asset(ICON_LIGHT_PNG) }),
         )
+        .route(SHARE_CARD_PATH, get(|| async { png_asset(SHARE_CARD_PNG) }))
         .route("/favicon.png", get(|| async { png_asset(ICON_32_PNG) }))
         .route("/api/gateway/health", get(health))
         .route("/api/gateway/models", get(models))
@@ -1094,6 +1104,12 @@ pub fn build_web_gateway_router(state: WebGatewayState) -> Router {
                 (enhanced_csp.clone(), "SAMEORIGIN")
             } else {
                 (csp.clone(), "DENY")
+            };
+            // Other sites show the share card in their link previews.
+            let (cache_control, resource_policy) = if request.uri().path() == SHARE_CARD_PATH {
+                ("public, max-age=86400", "cross-origin")
+            } else {
+                ("no-store", "same-origin")
             };
             async move {
                 let mut response = match timeout(request_timeout, next.run(request)).await {
@@ -1114,7 +1130,10 @@ pub fn build_web_gateway_router(state: WebGatewayState) -> Router {
                     header::REFERRER_POLICY,
                     HeaderValue::from_static("no-referrer"),
                 );
-                headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                headers.insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static(cache_control),
+                );
                 headers.insert(
                     "permissions-policy",
                     HeaderValue::from_static(
@@ -1127,12 +1146,40 @@ pub fn build_web_gateway_router(state: WebGatewayState) -> Router {
                 );
                 headers.insert(
                     "cross-origin-resource-policy",
-                    HeaderValue::from_static("same-origin"),
+                    HeaderValue::from_static(resource_policy),
                 );
                 response
             }
         }))
         .with_state(state)
+}
+
+/// `https://<host>` for the domain name in `Host`, or `""` (which leaves the
+/// tags relative) for an IP address, a bare name or anything malformed. Only
+/// these characters ever reach the page, so `Host` cannot inject markup.
+fn page_origin(headers: &HeaderMap) -> String {
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let Some(host) = hosts.next().and_then(|h| h.to_str().ok()) else {
+        return String::new();
+    };
+    let (name, port) = host.split_once(':').unwrap_or((host, "443"));
+    let is_domain = name.len() <= 253
+        && name.contains('.')
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        && name.parse::<Ipv4Addr>().is_err();
+    if hosts.next().is_some() || !is_domain || port.parse::<u16>().is_err() {
+        return String::new();
+    }
+    format!("https://{}", host.to_ascii_lowercase())
+}
+
+async fn page(headers: HeaderMap) -> Html<String> {
+    Html(HTML.replace(ORIGIN_PLACEHOLDER, &page_origin(&headers)))
 }
 
 fn png_asset(bytes: &'static [u8]) -> Response {

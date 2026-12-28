@@ -8,7 +8,23 @@
 <meta name="theme-color" content="#f4f5f7" media="(prefers-color-scheme: light)">
 <link rel="icon" type="image/png" href="/favicon.png">
 <link rel="apple-touch-icon" href="/assets/icon-dark.png">
-<title>LUCID — Public Pool Chat</title>
+<title>LUCID — Free AI chat, no account</title>
+<!-- The gateway fills in its own address in the tags below. -->
+<meta name="description" content="Free AI chat with no account. Open models answer from computers that people share through LUCID. The computer that answers can read your messages.">
+<link rel="canonical" href="__ORIGIN__/">
+<link rel="alternate" type="text/plain" href="/llms.txt" title="llms.txt">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="LUCID">
+<meta property="og:title" content="LUCID — Free AI chat, no account">
+<meta property="og:description" content="Free AI chat with no account. Open models answer from computers that people share through LUCID. The computer that answers can read your messages.">
+<meta property="og:url" content="__ORIGIN__/">
+<meta property="og:image" content="__ORIGIN__/assets/share-card.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="LUCID: Ask the community. A globe of connected computers beside a chat box.">
+<meta name="twitter:card" content="summary_large_image">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "WebApplication", "name": "LUCID Chat", "url": "__ORIGIN__/", "description": "Free AI chat with no account. Open models answer from computers that people share through LUCID. The computer that answers can read your messages.", "image": "__ORIGIN__/assets/share-card.png", "applicationCategory": "UtilitiesApplication", "operatingSystem": "Any", "browserRequirements": "Requires JavaScript", "isAccessibleForFree": true, "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}, "inLanguage": ["en", "es", "fr", "de", "pt", "it", "hi", "mr", "ja", "ko", "zh", "ar"], "featureList": ["Chat with open AI models that volunteers share", "Optional web search with sources", "Fact-check a reply against live web sources", "Specialist prompts", "Export a chat as Markdown"], "license": "https://www.gnu.org/licenses/agpl-3.0.html", "creator": {"@type": "Organization", "name": "Phase", "url": "https://phasebased.net/", "sameAs": "https://github.com/msitarzewski/phase"}}</script>
 <style>
 :root {
   --brand: #e00000;
@@ -306,6 +322,8 @@ main {
   line-height:1.15; color:var(--text); margin:4px 0 0;
 }
 .empty p { margin:0; color:var(--text-muted); font-size:14.5px; }
+.empty noscript p { margin-top:14px; }
+.empty noscript a { color:var(--link); }
 
 .turn { display:flex; flex-direction:column; gap:7px; }
 .turn.user { align-items:flex-end; }
@@ -1060,6 +1078,9 @@ body.kbd-open .agent-pop-foot { display:none; }
         <img class="empty-mark only-light" src="/assets/icon-light.png" alt="" width="56" height="56">
         <h1 data-i18n="heroTitle">Ask the community.</h1>
         <p data-i18n="heroSub">Live, cryptographically verified AI on the LUCID Public Pool. No account required.</p>
+        <noscript>
+          <p>This chat needs JavaScript. LUCID Chat is a free AI chat in your browser, with no account. Open models answer from computers that volunteers share, so the computer that answers can read your messages. For private chats, <a href="https://phasebased.net/releases.html">install LUCID</a> and run a model on your own computer. <a href="/llms.txt">More about this chat</a>.</p>
+        </noscript>
       </div>
     </section>
     <div class="dock">
@@ -1490,7 +1511,7 @@ const LANGS = [
 ];
 const I18N = {
   en: {
-    pageTitle: "LUCID — Public Pool Chat",
+    pageTitle: "LUCID — Free AI chat, no account",
     chats: "Chats", sidebarAria: "Local chat history", closeHistory: "Close history",
     saveChatsLabel: "Save chats in browser", saveChatsAria: "Save chats in browser IndexedDB",
     saveChatsOff: "Off by default. Turn on to store conversations locally in this browser's database (IndexedDB). Nothing is ever saved on the server.",
@@ -1691,7 +1712,7 @@ const I18N = {
     agentsBrowse: "Browse specialists ($)", agentsRemove: "Remove",
   },
   es: {
-    pageTitle: "LUCID — Chat del Pool Público",
+    pageTitle: "LUCID — Chat de IA gratis, sin cuenta",
     chats: "Chats", sidebarAria: "Historial local de chats", closeHistory: "Cerrar historial",
     saveChatsLabel: "Guardar chats en el navegador", saveChatsAria: "Guardar chats en IndexedDB del navegador",
     saveChatsOff: "Desactivado por defecto. Actívalo para guardar conversaciones localmente en la base de datos de este navegador (IndexedDB). Nada se guarda en el servidor.",
@@ -1777,7 +1798,7 @@ const I18N = {
     provSpecLink: "Leer la especificación del recibo",
   },
   fr: {
-    pageTitle: "LUCID — Chat du Pool Public",
+    pageTitle: "LUCID — Chat IA gratuit, sans compte",
     chats: "Discussions", sidebarAria: "Historique local des discussions", closeHistory: "Fermer l'historique",
     saveChatsLabel: "Enregistrer dans le navigateur", saveChatsAria: "Enregistrer les discussions dans IndexedDB",
     saveChatsOff: "Désactivé par défaut. Activez pour stocker les conversations localement dans ce navigateur (IndexedDB). Rien n'est jamais enregistré sur le serveur.",
@@ -1863,7 +1884,7 @@ const I18N = {
     provSpecLink: "Lire la spécification des reçus",
   },
   de: {
-    pageTitle: "LUCID — Public-Pool-Chat",
+    pageTitle: "LUCID — Kostenloser KI-Chat ohne Konto",
     chats: "Chats", sidebarAria: "Lokaler Chatverlauf", closeHistory: "Verlauf schließen",
     saveChatsLabel: "Chats im Browser speichern", saveChatsAria: "Chats in Browser-IndexedDB speichern",
     saveChatsOff: "Standardmäßig aus. Aktivieren, um Chats lokal in der Datenbank dieses Browsers (IndexedDB) zu speichern. Auf dem Server wird nichts gespeichert.",
@@ -1949,7 +1970,7 @@ const I18N = {
     provSpecLink: "Quittungs-Spezifikation lesen",
   },
   pt: {
-    pageTitle: "LUCID — Chat do Pool Público",
+    pageTitle: "LUCID — Chat de IA grátis, sem conta",
     chats: "Conversas", sidebarAria: "Histórico local de conversas", closeHistory: "Fechar histórico",
     saveChatsLabel: "Salvar chats no navegador", saveChatsAria: "Salvar chats no IndexedDB do navegador",
     saveChatsOff: "Desativado por padrão. Ative para guardar conversas localmente no banco de dados deste navegador (IndexedDB). Nada é salvo no servidor.",
@@ -2035,7 +2056,7 @@ const I18N = {
     provSpecLink: "Ler a especificação do recibo",
   },
   it: {
-    pageTitle: "LUCID — Chat del Pool Pubblico",
+    pageTitle: "LUCID — Chat IA gratis, senza account",
     chats: "Chat", sidebarAria: "Cronologia locale delle chat", closeHistory: "Chiudi cronologia",
     saveChatsLabel: "Salva chat nel browser", saveChatsAria: "Salva chat in IndexedDB del browser",
     saveChatsOff: "Disattivato per impostazione predefinita. Attiva per salvare le chat localmente in questo browser (IndexedDB). Nulla viene salvato sul server.",
@@ -2121,7 +2142,7 @@ const I18N = {
     provSpecLink: "Leggi la specifica delle ricevute",
   },
   ja: {
-    pageTitle: "LUCID — パブリックプール・チャット",
+    pageTitle: "LUCID — 無料AIチャット・アカウント不要",
     chats: "チャット", sidebarAria: "ローカルのチャット履歴", closeHistory: "履歴を閉じる",
     saveChatsLabel: "ブラウザに履歴を保存", saveChatsAria: "ブラウザのIndexedDBにチャットを保存",
     saveChatsOff: "初期状態はオフです。オンにするとこのブラウザ内（IndexedDB）のみに会話が保存されます。サーバーには一切保存されません。",
@@ -2207,7 +2228,7 @@ const I18N = {
     provSpecLink: "レシート仕様を読む",
   },
   ko: {
-    pageTitle: "LUCID — 퍼블릭 풀 채팅",
+    pageTitle: "LUCID — 무료 AI 채팅, 계정 불필요",
     chats: "채팅", sidebarAria: "로컬 채팅 기록", closeHistory: "기록 닫기",
     saveChatsLabel: "브라우저에 채팅 저장", saveChatsAria: "브라우저 IndexedDB에 채팅 저장",
     saveChatsOff: "기본값은 꺼짐입니다. 켜면 이 브라우저(IndexedDB)에만 대화가 저장되며 서버에는 저장되지 않습니다.",
@@ -2293,7 +2314,7 @@ const I18N = {
     provSpecLink: "영수증 사양 읽기",
   },
   zh: {
-    pageTitle: "LUCID — 公共算力池对话",
+    pageTitle: "LUCID — 免费 AI 对话，无需账号",
     chats: "对话", sidebarAria: "本地对话记录", closeHistory: "关闭记录",
     saveChatsLabel: "在浏览器中保存对话", saveChatsAria: "在浏览器 IndexedDB 中保存对话",
     saveChatsOff: "默认关闭。开启后仅保存在当前浏览器的本地数据库（IndexedDB）中，服务器绝不保存。",
@@ -2379,7 +2400,7 @@ const I18N = {
     provSpecLink: "阅读回执规范",
   },
   ar: {
-    pageTitle: "LUCID — دردشة المجمع العام",
+    pageTitle: "LUCID — دردشة ذكاء اصطناعي مجانية دون حساب",
     chats: "المحادثات", sidebarAria: "سجل المحادثات المحلي", closeHistory: "إغلاق السجل",
     saveChatsLabel: "حفظ المحادثات في المتصفح", saveChatsAria: "حفظ المحادثات في IndexedDB بالمتصفح",
     saveChatsOff: "مغلق افتراضيًا. فعّله لحفظ المحادثات محليًا في قاعدة بيانات هذا المتصفح (IndexedDB). لا يُحفظ شيء على الخادم مطلقًا.",
@@ -2465,7 +2486,7 @@ const I18N = {
     provSpecLink: "اقرأ مواصفات الإيصال",
   },
   hi: {
-    pageTitle: "LUCID — पब्लिक पूल चैट",
+    pageTitle: "LUCID — मुफ़्त AI चैट, बिना खाते के",
     chats: "चैट", sidebarAria: "लोकल चैट इतिहास", closeHistory: "इतिहास बंद करें",
     saveChatsLabel: "ब्राउज़र में चैट सहेजें", saveChatsAria: "ब्राउज़र IndexedDB में चैट सहेजें",
     saveChatsOff: "डिफ़ॉल्ट रूप से बंद है। बातचीत को इस ब्राउज़र के डेटाबेस (IndexedDB) में लोकल रूप से सहेजने के लिए चालू करें। सर्वर पर कभी कुछ नहीं सहेजा जाता।",
@@ -2551,7 +2572,7 @@ const I18N = {
     provSpecLink: "रसीद स्पेक पढ़ें",
   },
   mr: {
-    pageTitle: "LUCID — पब्लिक पूल चॅट",
+    pageTitle: "LUCID — मोफत AI चॅट, खात्याशिवाय",
     chats: "चॅट्स", sidebarAria: "लोकल चॅट इतिहास", closeHistory: "इतिहास बंद करा",
     saveChatsLabel: "ब्राउझरमध्ये चॅट जतन करा", saveChatsAria: "ब्राउझर IndexedDB मध्ये चॅट जतन करा",
     saveChatsOff: "डिफॉल्टनुसार बंद आहे. संभाषणे या ब्राउझरच्या डेटाबेसमध्ये (IndexedDB) लोकलरीत्या जतन करण्यासाठी चालू करा. सर्व्हरवर कधीही काहीही जतन केले जात नाही.",
