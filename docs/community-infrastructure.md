@@ -231,6 +231,7 @@ This passes `caddy validate` and is already in `caddy fmt` form (Caddy v2.11). W
 - **No `encode gzip`/`zstd`:** compression buffers SSE frames, and `zstd` has broken Safari streaming before. The HTML page is a single small file, so there is little to gain anyway.
 - **Headers:** add HSTS and drop the `Server` banner. **Do not override the gateway's own security headers.** It already sends a hash-locked `Content-Security-Policy`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and `Cache-Control: no-store`. Replacing the CSP would either break the page or weaken it.
 - **`X-Forwarded-For`:** Caddy (2.5+) discards any client-supplied value and sends the real client IP, which is what the gateway expects. If you put a CDN in front of Caddy, set Caddy's `trusted_proxies` to that CDN's published ranges. Never trust arbitrary sources.
+- **`Host`:** Caddy passes the visitor's `Host` header on. The gateway uses it to refuse chats sent from other sites, and to put your own address in its link previews and search tags. Don't rewrite it.
 - **No access log:** Caddy writes none unless you add a `log` directive. Keep it that way, and never log request bodies or headers. The `X-Lucid-Search-Key` header carries visitors' own search API keys.
 
 Then run `sudo systemctl reload caddy` and check:

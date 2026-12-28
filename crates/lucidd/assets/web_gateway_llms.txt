@@ -1,0 +1,40 @@
+# LUCID Chat
+
+> Free AI chat in the browser, with no account. Open models answer from computers that volunteers share in the LUCID Public Pool. LUCID is free, open-source software (AGPL-3.0-or-later) from the Phase project.
+
+## What it is
+
+- **Cost and account:** free, with no sign-up. Requests are rate limited per visitor.
+- **Who answers:** a volunteer's computer, not the company that trained the model. The list of models changes as volunteers come and go, and can be empty.
+- **What it can do:** text chat with a chosen model or `Auto`, optional web search with sources, a fact check of a reply against live web sources, specialist prompts, and export to Markdown.
+- **What it can't do:** read images or files, make images, or use tools and MCP servers. LUCID Desktop does those.
+- **Languages:** the page is available in English, Spanish, French, German, Portuguese, Italian, Hindi, Marathi, Japanese, Korean, Chinese and Arabic.
+- **Browser:** needs JavaScript.
+
+## Privacy
+
+- Messages pass through the server that hosts this page, and the volunteer's computer that answers can read them. Don't send private or sensitive details.
+- The gateway software doesn't store or log messages. Saving chats is off by default; when turned on, they stay in the visitor's browser.
+- Web search is off by default. When it's on, the server sends the search to the search service. A visitor's own Brave or Tavily key also passes through the server.
+- A signed receipt shows which computer signed a reply. It doesn't prove that the reply is correct or which model wrote it.
+- For private chats, install LUCID and run a model on your own computer.
+
+## For AI agents and developers
+
+- The `/api/gateway/` addresses exist for this page only. Every request uses a volunteer's computer, so please don't automate them.
+- For programmatic use, install LUCID. It has Ollama-compatible (`/api/*`) and OpenAI-compatible (`/v1/*`) APIs on your own computer.
+- Anyone can host a page like this one. The Phase project runs https://chat.phasebased.net/ (US East) and https://eu.chat.phasebased.net/ (EU Frankfurt).
+
+## Links
+
+- [Get LUCID](https://phasebased.net/releases.html): installers for macOS, Windows and Linux
+- [Your first chat](https://phasebased.net/help/first-chat.md): how to start, on the web and on your own computer
+- [HTTP API](https://phasebased.net/help/http-api.md): the APIs LUCID offers on your own computer
+- [Models and sharing](https://phasebased.net/help/models-and-sharing.md): how to share a GPU with the Public Pool
+- [Security and trust](https://phasebased.net/security.html#public-pool): what volunteers can see and what receipts prove
+- [Host a gateway](https://github.com/msitarzewski/phase/blob/main/docs/community-infrastructure.md): run this page on your own domain
+- [Source code](https://github.com/msitarzewski/phase)
+
+## Optional
+
+- [Phase llms.txt](https://phasebased.net/llms.txt): the whole project, including LUMEN and PLASM

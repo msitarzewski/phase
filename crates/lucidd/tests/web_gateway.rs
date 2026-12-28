@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use axum::{
     body::{to_bytes, Body},
     extract::ConnectInfo,
-    http::{header, Request, StatusCode},
+    http::{header, HeaderValue, Request, StatusCode},
     response::Response,
     Router,
 };
@@ -257,6 +257,99 @@ async fn web_gateway_html_and_security_headers() {
     assert!(html.contains("noopener noreferrer"));
     assert!(html.contains("textContent"));
     assert!(!html.contains("innerHTML"));
+}
+
+#[tokio::test]
+async fn web_gateway_page_describes_itself_to_link_previews_and_crawlers() {
+    let router = app(
+        Arc::new(MockBackend::default()),
+        WebGatewayConfig::default(),
+    );
+    let page_for = |hosts: &'static [&'static str]| {
+        let router = router.clone();
+        async move {
+            let mut req = request("/", IP, None, None);
+            req.headers_mut().remove(header::HOST);
+            for host in hosts {
+                req.headers_mut()
+                    .append(header::HOST, HeaderValue::from_static(host));
+            }
+            body(router.oneshot(req).await.unwrap()).await
+        }
+    };
+
+    let html = page_for(&["Chat.Example.org"]).await;
+    for tag in [
+        r#"<meta name="description" content="Free AI chat"#,
+        r#"<link rel="canonical" href="https://chat.example.org/">"#,
+        r#"<meta property="og:url" content="https://chat.example.org/">"#,
+        r#"<meta property="og:image" content="https://chat.example.org/assets/share-card.png">"#,
+        r#"<meta name="twitter:card" content="summary_large_image">"#,
+    ] {
+        assert!(html.contains(tag), "missing {tag}");
+    }
+    assert!(!html.contains("__ORIGIN__"));
+    let structured: Value = serde_json::from_str(
+        html.split_once(r#"<script type="application/ld+json">"#)
+            .unwrap()
+            .1
+            .split_once("</script>")
+            .unwrap()
+            .0,
+    )
+    .unwrap();
+    assert_eq!(structured["@type"], "WebApplication");
+    assert_eq!(structured["url"], "https://chat.example.org/");
+
+    assert!(page_for(&["chat.example.org:8443"])
+        .await
+        .contains(r#"<link rel="canonical" href="https://chat.example.org:8443/">"#));
+    // Anything but one plain domain name leaves the tags relative.
+    for hosts in [
+        &[][..],
+        &["127.0.0.1:8788"],
+        &["[::1]:8788"],
+        &["localhost"],
+        &["example.org:port"],
+        &["example.org/\"><script>alert(1)</script>"],
+        &["user@example.org"],
+        &["chat.example.org", "other.example.org"],
+    ] {
+        let html = page_for(hosts).await;
+        assert!(
+            html.contains(r#"<link rel="canonical" href="/">"#),
+            "{hosts:?}"
+        );
+        assert!(!html.contains("alert(1)"), "{hosts:?}");
+    }
+
+    let get = |path: &'static str| router.clone().oneshot(request(path, IP, None, None));
+    for (path, start) in [
+        ("/llms.txt", "# LUCID Chat\n"),
+        ("/robots.txt", "User-agent: *\nAllow: /\n"),
+    ] {
+        let response = get(path).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/plain; charset=utf-8"
+        );
+        assert!(body(response).await.starts_with(start), "{path}");
+    }
+
+    let card = get("/assets/share-card.png").await.unwrap();
+    assert_eq!(card.headers()[header::CONTENT_TYPE], "image/png");
+    assert_eq!(
+        card.headers()["cross-origin-resource-policy"],
+        "cross-origin"
+    );
+    assert_eq!(
+        card.headers()[header::CACHE_CONTROL],
+        "public, max-age=86400"
+    );
+    let png = to_bytes(card.into_body(), 1024 * 1024).await.unwrap();
+    // Width and height in the PNG header match the og:image tags.
+    assert_eq!(png[16..24], [0, 0, 4, 176, 0, 0, 2, 118]);
 }
 
 #[tokio::test]
