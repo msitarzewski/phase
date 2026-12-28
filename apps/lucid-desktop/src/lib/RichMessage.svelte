@@ -1,7 +1,6 @@
 <script lang="ts">
   import "katex/dist/katex.min.css";
   import { isTauri } from "@tauri-apps/api/core";
-  import { openUrl } from "@tauri-apps/plugin-opener";
   import ChartBlock from "./ChartBlock.svelte";
   import { parseRichMessage, safeProseHref } from "./markdown";
   import MermaidBlock from "./MermaidBlock.svelte";
@@ -39,9 +38,9 @@
       if (!href) return;
       blockedLink = null;
       if (isTauri()) {
-        // Respect the native opener scope. Never bypass a denied permission
-        // with a new webview/navigation fallback; offer explicit copying.
-        void openUrl(href).catch(() => { blockedLink = href; });
+        // Replies cannot open the system browser. Never fall back to a new
+        // webview or navigation; offer explicit copying.
+        blockedLink = href;
       } else {
         window.open(href, "_blank", "noopener,noreferrer");
       }
