@@ -31,7 +31,7 @@ Open WebUI `v0.12.3+` features—including native `tools` / `tool_choice`, `thin
 
 ## Use Public Pool models in another app
 
-Other apps use only this computer and your Trusted Circle until you decide otherwise. To let them chat with community models:
+Other apps don't see Public Pool models until you allow it. To let them chat with community models:
 
 1. In LUCID Desktop, open **Settings → General** and turn on **Use Public Community Pool**.
 2. Turn on **Let other apps use the Public Pool**. For `lucidd` on its own, set `public_consume_enabled = true` and `public_consume_apps_enabled = true` in `node.toml`.
@@ -42,6 +42,7 @@ Other apps use only this computer and your Trusted Circle until you decide other
 
 - A plain model name or `"model": "auto"` never goes to the Public Pool. If only the Public Pool could answer, LUCID refuses the request and says why.
 - Public Pool models answer plain chat only. Turn off tools and images for them. Coding agents need tools, so use a model on your own computer or in your Trusted Circle.
+- An app written for LUCID can also ask for the Public Pool with the [`X-Lucid-Public-Only` header](http-api.md). That works whenever **Use Public Community Pool** is on.
 
 ## Launch a coding agent from the terminal
 
@@ -147,7 +148,7 @@ OpenCode can connect to LUCID through `~/.config/opencode/opencode.json` and aut
 If you use OpenCode's native Ollama discovery (`OLLAMA_HOST=http://127.0.0.1:11435`, or `:11434` for standalone `lucidd`), LUCID serves:
 
 - `GET /api/tags` with the integer `size` and `details.parameter_size` fields required by Ollama clients.
-- `POST /api/show` listing `"tools"` in `capabilities` for every `llama.cpp` model so agents enable native tool calling automatically.
+- `POST /api/show` listing `"tools"` in `capabilities` for every `llama.cpp` model on your computer or in your Trusted Circle so agents enable native tool calling automatically.
 
 Verify both endpoints in a terminal anytime:
 

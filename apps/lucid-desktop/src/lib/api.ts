@@ -81,7 +81,8 @@ export interface DaemonStatus {
   auto_discover_local_models?: boolean;
   providing_enabled: boolean;
   public_consume_enabled?: boolean;
-  /** Other apps on this computer may choose Public Pool models (default off). */
+  /** Other apps on this computer may choose Public Pool models (default off).
+   *  Missing when the engine is older than this setting. */
   public_consume_apps_enabled?: boolean;
   public_donate_enabled?: boolean;
   /**

@@ -933,9 +933,11 @@ const HEADER_NO_PUBLIC_FALLBACK: &str = "x-lucid-no-public-fallback";
 
 /// Starts the name of every Public Pool model in other apps, so the choice shows
 /// in any app. A model alias cannot contain `/`, so no other model has such a name.
-pub const PUBLIC_MODEL_PREFIX: &str = "public-pool/";
-const PUBLIC_POOL_NOT_CHOSEN: &str = "Only the Public Pool can answer this, and the request did not choose it. In LUCID, open Settings > General and turn on \"Let other apps use the Public Pool\". Then pick a model whose name starts with public-pool/.";
-const PUBLIC_POOL_APPS_OFF: &str = "Public Pool models are turned off for other apps. In LUCID, open Settings > General and turn on \"Let other apps use the Public Pool\".";
+const PUBLIC_MODEL_PREFIX: &str = "public-pool/";
+const PUBLIC_POOL_NOT_CHOSEN: &str = "Only the Public Pool can answer this, and the request did not choose it. To use it for chat, pick a model whose name starts with public-pool/. They are listed while \"Let other apps use the Public Pool\" is on in LUCID, under Settings > General.";
+pub(crate) const PUBLIC_POOL_APPS_OFF: &str = "Public Pool models are turned off for other apps. In LUCID, open Settings > General and turn on \"Use Public Community Pool\" and \"Let other apps use the Public Pool\".";
+const PUBLIC_MODEL_NOT_OFFERED: &str =
+    "No volunteer offers this Public Pool model right now. Try again later or pick another model.";
 const PUBLIC_POOL_TEXT_ONLY: &str = "Public Pool models answer plain text only. Turn off tools and images for this model, or pick a model on this computer or in your Trusted Circle.";
 const PUBLIC_POOL_CHAT_ONLY: &str =
     "Public Pool models answer chat requests only. Use /api/chat or /v1/chat/completions.";
@@ -1068,7 +1070,7 @@ fn parse_no_public_fallback(headers: &HeaderMap) -> bool {
 }
 
 /// The alias behind a `public-pool/` name.
-fn public_model_alias(model: &str) -> Option<&str> {
+pub fn public_model_alias(model: &str) -> Option<&str> {
     let prefix = model.get(..PUBLIC_MODEL_PREFIX.len())?;
     prefix
         .eq_ignore_ascii_case(PUBLIC_MODEL_PREFIX)
@@ -1095,13 +1097,15 @@ fn chosen_public_model<'a>(
             "x-lucid-local-only cannot be used with a Public Pool model"
         });
     }
-    if !by_header {
-        if parse_no_public_fallback(headers) {
-            return Err(PRIVATE_CHAT_NOT_PUBLIC);
-        }
-        if !state.node_config.public_consume_apps_enabled() {
-            return Err(PUBLIC_POOL_APPS_OFF);
-        }
+    if parse_no_public_fallback(headers) {
+        return Err(if by_header {
+            "x-lucid-no-public-fallback and x-lucid-public-only cannot both be set"
+        } else {
+            PRIVATE_CHAT_NOT_PUBLIC
+        });
+    }
+    if !by_header && !state.node_config.public_consume_apps_enabled() {
+        return Err(PUBLIC_POOL_APPS_OFF);
     }
     if needs_tools_or_images {
         return Err(PUBLIC_POOL_TEXT_ONLY);
@@ -1119,21 +1123,33 @@ fn public_pool_refusal(headers: &HeaderMap) -> &'static str {
 }
 
 /// Public Pool models other apps may choose, one per name. Empty while the
-/// switch for other apps is off.
+/// switch for other apps is off. A name that stands for different models is left
+/// out, because the router refuses it. Any of a model's providers may answer, so
+/// its context is the smallest they offer.
 async fn public_models_for_apps(state: &AppState) -> Vec<crate::registry::ModelCapabilities> {
     if !state.node_config.public_consume_apps_enabled() || !public_ephemeral_active(state).await {
         return Vec::new();
     }
-    let mut names = std::collections::HashSet::new();
-    let mut models = Vec::new();
+    let mut conflicts = std::collections::HashSet::new();
+    let mut models = std::collections::BTreeMap::new();
     for (peer, caps) in state.registry.public_pool_offers().await {
-        if state.router.classify_remote_provider(&peer) == Some(crate::router::PeerTier::PublicPool)
-            && names.insert(public_model_name(&caps))
+        let name = public_model_name(&caps);
+        let (cid, listed) = models
+            .entry(name.clone())
+            .or_insert((caps.model_cid, None::<crate::registry::ModelCapabilities>));
+        if *cid != caps.model_cid {
+            conflicts.insert(name);
+        } else if state.router.classify_remote_provider(&peer)
+            == Some(crate::router::PeerTier::PublicPool)
         {
-            models.push(caps);
+            match listed {
+                Some(known) => known.context_length = known.context_length.min(caps.context_length),
+                None => *listed = Some(caps),
+            }
         }
     }
-    models
+    models.retain(|name, _| !conflicts.contains(name));
+    models.into_values().filter_map(|(_, caps)| caps).collect()
 }
 
 /// The Public Pool model that other apps know by this `public-pool/` name.
@@ -1307,7 +1323,11 @@ async fn route_job(
         return Err(Box::new(refused_response(reason)));
     }
     if matches!(&decision.via, RouteVia::PublicPool { .. }) {
-        return Err(Box::new(refused_response(public_pool_refusal(headers))));
+        // Ollama clients show the reason only when it is in `error`.
+        let body = serde_json::json!({ "error": public_pool_refusal(headers) });
+        return Err(Box::new(
+            (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response(),
+        ));
     }
     let cid = cid.ok_or_else(|| Box::new(refused_response("model CID resolution failed")))?;
     Ok((decision, cid.to_hex(), resolved))
@@ -6391,9 +6411,8 @@ async fn handle_tags(State(state): State<AppState>) -> Json<TagsResponse> {
         Err(error) => tracing::debug!(%error, "network model catalog unavailable"),
     }
     for caps in public_models_for_apps(&state).await {
-        if !known.insert(caps.model_cid) {
-            continue;
-        }
+        // Listed even beside the same model at home: the name says where it runs.
+        known.insert(caps.model_cid);
         let mut tag = tag_model_from_caps_with_size(None, &caps);
         // Open WebUI sends back `model`, others `name`: both say where it runs.
         tag.name = public_model_name(&caps);
@@ -7747,11 +7766,13 @@ async fn handle_chat(
         }
     };
 
-    let ((handle, mut job_stream, receipt_verification), spot_check) = match state
-        .router
-        .execute_with_spot_check(&decision, manifest)
-        .await
-    {
+    // A choice by header is LUCID's own, and does not need the switch for other apps.
+    let named_public = public_model.is_some() && !parse_public_only(&headers);
+    let dispatched = crate::router::dispatch_named_public(named_public, || {
+        state.router.execute_with_spot_check(&decision, manifest)
+    })
+    .await;
+    let ((handle, mut job_stream, receipt_verification), spot_check) = match dispatched {
         Ok(t) => t,
         Err(e) if (uses_tools || uses_images) && tool_request_rejection(&e).is_some() => {
             telemetry_guard.fail("refused");

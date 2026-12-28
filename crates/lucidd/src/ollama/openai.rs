@@ -459,11 +459,13 @@ pub(super) async fn handle_chat_completions(
         }
     };
 
-    let ((handle, mut job_stream, receipt_verification), spot_check) = match state
-        .router
-        .execute_with_spot_check(&decision, manifest)
-        .await
-    {
+    // A choice by header is LUCID's own, and does not need the switch for other apps.
+    let named_public = public_model.is_some() && !parse_public_only(&headers);
+    let dispatched = crate::router::dispatch_named_public(named_public, || {
+        state.router.execute_with_spot_check(&decision, manifest)
+    })
+    .await;
+    let ((handle, mut job_stream, receipt_verification), spot_check) = match dispatched {
         Ok(execution) => execution,
         Err(RouterError::Worker(WorkerError::BadManifest(reason))) => {
             telemetry_guard.fail("refused");
@@ -819,7 +821,7 @@ pub(super) async fn handle_models(
                 return bad_request(reason);
             }
             let Some(caps) = public_model_for_apps(&state, &model).await else {
-                return busy_openai_error(no_ready_chat_model(false));
+                return busy_openai_error(PUBLIC_MODEL_NOT_OFFERED);
             };
             let name = public_model_name(&caps);
             let data = serde_json::json!([{
@@ -923,11 +925,11 @@ pub(super) async fn handle_models(
             ),
         );
     }
-    for caps in public_models_for_apps(&state).await {
-        caps_by_digest
-            .entry(format!("sha256:{}", caps.model_cid.to_hex()))
-            .or_insert((caps.context_length.max(1), false, false));
-    }
+    let public_context: std::collections::HashMap<String, u32> = public_models_for_apps(&state)
+        .await
+        .iter()
+        .map(|caps| (public_model_name(caps), caps.context_length.max(1)))
+        .collect();
     let Json(tags) = handle_tags(State(state)).await;
     let data = tags
         .models
@@ -937,11 +939,12 @@ pub(super) async fn handle_models(
             let created = chrono::DateTime::parse_from_rfc3339(&model.modified_at)
                 .map(|timestamp| timestamp.timestamp().max(0))
                 .unwrap_or(0);
-            let (context_length, mut tools, mut vision) = caps_by_digest
+            let (mut context_length, mut tools, mut vision) = caps_by_digest
                 .get(&model.digest)
                 .copied()
                 .unwrap_or((8192, true, false));
             if model.x_lucid_access == Some("public-pool") {
+                context_length = public_context.get(&model.name).copied().unwrap_or(8192);
                 tools = false;
                 vision = false;
             }

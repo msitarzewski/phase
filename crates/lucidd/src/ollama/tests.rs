@@ -4800,6 +4800,7 @@ async fn public_pool_models_reach_other_apps_only_by_name_and_with_consent() {
     use crate::registry::{DhtTransport, ModelCapabilities, ModelCid, ModelRegistry};
     use std::collections::HashMap;
     use std::sync::Mutex;
+    use tower::ServiceExt as _;
 
     struct CatalogMemoryDht {
         records: Mutex<HashMap<Vec<u8>, Vec<Vec<u8>>>>,
@@ -4926,6 +4927,7 @@ async fn public_pool_models_reach_other_apps_only_by_name_and_with_consent() {
         advertised_at: now_ms,
         valid_until: now_ms + 300_000,
     };
+    let own_registry = registry.clone();
     let private_caps = sample_caps("private-dht-only:latest", 71);
     let public_caps = ModelCapabilities {
         context_length: 32_768,
@@ -5174,8 +5176,106 @@ async fn public_pool_models_reach_other_apps_only_by_name_and_with_consent() {
     let path = "/v1/models?model=public-pool/not-offered";
     let ready = send_with_bearer(&app, Method::GET, path, None, None).await;
     assert_eq!(ready.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(ready.text().contains("No volunteer offers"));
     let ready = send_with_bearer(&app, Method::GET, "/v1/models?model=auto", None, None).await;
     assert_eq!(ready.status, StatusCode::SERVICE_UNAVAILABLE);
+    // An Ollama client finds the reason in `error`.
+    let reply = chat("/api/chat", "auto", none.clone()).await;
+    let error = reply.json()["error"].as_str().unwrap().to_owned();
+    assert!(error.contains("did not choose it"), "{error}");
+
+    // 5. A request marked private stays private, whatever else it asks for.
+    for path in chats {
+        for (model, choice) in [
+            (public_name, None),
+            (public_name, Some(HEADER_PUBLIC_ONLY)),
+            ("public-shared:latest", Some(HEADER_PUBLIC_ONLY)),
+        ] {
+            let mut request = Request::builder()
+                .method(Method::POST)
+                .uri(path)
+                .header(header::HOST, "127.0.0.1:11434")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(HEADER_NO_PUBLIC_FALLBACK, "true");
+            if let Some(choice) = choice {
+                request = request.header(choice, "true");
+            }
+            let body = serde_json::json!({
+                "model": model,
+                "messages": [{"role": "user", "content": "private words"}],
+            });
+            let reply = app
+                .clone()
+                .oneshot(request.body(Body::from(body.to_string())).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(reply.status(), StatusCode::BAD_REQUEST, "{path} {model}");
+        }
+    }
+
+    // 6. Another volunteer offers the same model with less context: either may
+    //    answer, so the smaller one is shown. A different model under the same
+    //    name takes the name off the list, as the router refuses it.
+    let same_model = ModelCapabilities {
+        context_length: 4096,
+        ..public_caps.clone()
+    };
+    let other_model = sample_caps("public-shared:latest", 73);
+    let mut volunteers = vec![provider_peer];
+    for (caps, listed) in [(same_model, true), (other_model, false)] {
+        let volunteer = NodeIdentity::generate();
+        let volunteer_registry = ModelRegistry::new(volunteer.clone(), dht.clone());
+        volunteer_registry.set_dht_publish_enabled(false);
+        volunteer_registry
+            .advertise_loaded(caps.clone())
+            .await
+            .unwrap();
+        assert!(volunteer_registry
+            .publish_public_catalog(&crate::node_config::NodeConfig {
+                public_donate_enabled: true,
+                approved_provide_models: vec![caps.model_id.clone()],
+                ..Default::default()
+            })
+            .await
+            .unwrap());
+        volunteers.push(
+            crate::registry::peer_id_from_ed25519_pubkey(&volunteer.verifying_key().to_bytes())
+                .unwrap(),
+        );
+        own_registry
+            .refresh_public_pool_peers(
+                phase_net::PeerId::random(),
+                volunteers
+                    .iter()
+                    .map(|peer_id| phase_net::discovery::RendezvousPeer {
+                        namespace: phase_net::discovery::PUBLIC_POOL_NAMESPACE.into(),
+                        peer_id: *peer_id,
+                        addresses: vec!["/ip4/127.0.0.1/tcp/12345".parse().unwrap()],
+                        ttl_seconds: 120,
+                    })
+                    .collect(),
+            )
+            .await;
+        assert_eq!(
+            own_registry.public_pool_offers().await.len(),
+            volunteers.len()
+        );
+        let list = send_with_bearer(&app, Method::GET, "/v1/models", None, None).await;
+        let tags = send_with_bearer(&app, Method::GET, "/api/tags", None, None).await;
+        let path = format!("/v1/models?model={public_name}");
+        let ready = send_with_bearer(&app, Method::GET, &path, None, None).await;
+        if listed {
+            assert_eq!(names(&list, "data", "id"), [public_name]);
+            assert_eq!(names(&tags, "models", "name"), [public_name]);
+            assert_eq!(list.json()["data"][0]["context_length"], 4096);
+            assert_eq!(ready.json()["data"][0]["context_length"], 4096);
+        } else {
+            let public = |names: Vec<String>| names.iter().any(|name| name == public_name);
+            assert!(!public(names(&list, "data", "id")));
+            assert!(!public(names(&tags, "models", "name")));
+            assert_eq!(ready.status, StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
 }
 
 #[test]

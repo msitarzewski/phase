@@ -276,6 +276,22 @@ tokio::task_local! {
     /// along with the dispatch future, queued or not.
     static LOCAL_ONLY_DISPATCH: bool;
     static PUBLIC_POOL_DISPATCH: bool;
+    /// Set while a request that chose the Public Pool by model name is sent.
+    static NAMED_PUBLIC_DISPATCH: bool;
+}
+
+/// Send a request, noting whether it chose the Public Pool by model name. That
+/// needs the switch for other apps, which is read again just before the prompt
+/// leaves: checking a new provider can take seconds, and the user may turn the
+/// switch off meanwhile.
+pub(crate) async fn dispatch_named_public<F, Fut>(by_name: bool, dispatch: F) -> Fut::Output
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future,
+{
+    NAMED_PUBLIC_DISPATCH
+        .scope(by_name, async move { dispatch().await })
+        .await
 }
 
 /// Run a local dispatch with its `X-Lucid-Local-Only` posture visible to
@@ -2788,6 +2804,19 @@ impl Router {
         if self.peer_tier(&peer_id, &self.authorized_issuers()) != Some(tier) {
             return Err(RouterError::Refused {
                 reason: "peer trust tier changed before dispatch".into(),
+            });
+        }
+        if tier == PeerTier::PublicPool
+            && NAMED_PUBLIC_DISPATCH
+                .try_with(|by_name| *by_name)
+                .unwrap_or(false)
+            && !self
+                .public_config
+                .as_ref()
+                .is_some_and(|cfg| cfg.public_consume_apps_enabled())
+        {
+            return Err(RouterError::Refused {
+                reason: crate::ollama::PUBLIC_POOL_APPS_OFF.into(),
             });
         }
         let (discovery, job) = match tier {
@@ -6250,6 +6279,25 @@ mod public_pool_tests {
         ));
         let virtual_model = router.ready_chat_model("auto", false, false).await.unwrap();
         assert!(virtual_model.decision.fallback_peers.is_empty());
+        // The switch for other apps went off after the request was routed.
+        let send = |by_name| {
+            dispatch_named_public(by_name, || {
+                router.execute(&decision, sign(&NodeIdentity::generate(), text_job()))
+            })
+        };
+        let apps_off = |result: Result<RoutedExecution, RouterError>| {
+            matches!(result, Err(RouterError::Refused { reason })
+                if reason == crate::ollama::PUBLIC_POOL_APPS_OFF)
+        };
+        assert!(apps_off(send(true).await));
+        assert!(!apps_off(send(false).await));
+        config
+            .update(|cfg| {
+                cfg.public_consume_apps_enabled = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(!apps_off(send(true).await));
         config.set_public_consume_enabled(false).unwrap();
         assert!(router
             .execute(&decision, sign(&NodeIdentity::generate(), text_job()))
