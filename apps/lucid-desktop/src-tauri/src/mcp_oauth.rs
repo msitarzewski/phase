@@ -16,7 +16,6 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, State, WebviewWindow};
-use tauri_plugin_opener::OpenerExt;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::time::timeout;
@@ -1054,8 +1053,7 @@ pub async fn start_mcp_oauth(
         &server,
         |message| super::confirm_mcp_native(&app, "Confirm MCP OAuth Sign-In", message),
         |url| {
-            app.opener()
-                .open_url(url.as_str(), None::<&str>)
+            open::that_detached(url.as_str())
                 .map_err(|_| anyhow!("Could not open the system browser."))
         },
     )
