@@ -1777,6 +1777,43 @@ mod tests {
             provide_wasm_enabled: true,
             authorized_submitters: vec![key_hex(&NodeIdentity::generate())],
             approved_module_cids: vec![module.to_string()],
+            circle_submitters: vec![key.clone()],
+            ..crate::config::Config::default()
+        };
+        config.save(&path).unwrap();
+        let grants = CircleWasmGrants::default();
+        assert!(grants.reload_from(&path).unwrap());
+        let snapshot = grants.snapshot();
+        assert!(!snapshot.share_wasm);
+        assert_eq!(snapshot.submitters, [key.as_str()]);
+        assert_eq!(snapshot.approved_module_cids, std::slice::from_ref(&module));
+        assert!(!snapshot.permits(&key, &module));
+        assert!(
+            !grants.reload_from(&path).unwrap(),
+            "unchanged config is a no-op"
+        );
+
+        std::fs::write(&path, b"{ not json").unwrap();
+        assert!(grants.reload_from(&path).is_err());
+        assert_eq!(grants.snapshot(), CircleWasmPolicy::disabled());
+        std::fs::remove_file(&path).unwrap();
+        assert!(grants.reload_from(&path).is_err());
+        assert!(!grants.snapshot().share_wasm);
+    }
+
+    // Sharing configs are refused off Unix (`sharing_platform_supported`), so
+    // the success path that grants sharing only applies there.
+    #[cfg(unix)]
+    #[test]
+    fn reload_from_applies_sharing_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plasm.json");
+        let key = key_hex(&NodeIdentity::generate());
+        let module = BlobId::from_content(b"module");
+        let config = crate::config::Config {
+            provide_wasm_enabled: true,
+            authorized_submitters: vec![key_hex(&NodeIdentity::generate())],
+            approved_module_cids: vec![module.to_string()],
             share_wasm: true,
             circle_submitters: vec![key.clone()],
             ..crate::config::Config::default()
@@ -1789,13 +1826,6 @@ mod tests {
             !grants.reload_from(&path).unwrap(),
             "unchanged config is a no-op"
         );
-
-        std::fs::write(&path, b"{ not json").unwrap();
-        assert!(grants.reload_from(&path).is_err());
-        assert_eq!(grants.snapshot(), CircleWasmPolicy::disabled());
-        std::fs::remove_file(&path).unwrap();
-        assert!(grants.reload_from(&path).is_err());
-        assert!(!grants.snapshot().share_wasm);
     }
 
     #[test]
