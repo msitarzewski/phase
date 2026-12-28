@@ -1506,6 +1506,10 @@ struct CollectedResponse {
 }
 
 impl CollectedResponse {
+    fn text(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(&self.body)
+    }
+
     fn json(&self) -> serde_json::Value {
         serde_json::from_slice(&self.body).expect("JSON body")
     }
@@ -4792,10 +4796,11 @@ async fn settings_validation_or_persistence_failure_discards_prepared_public_tra
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn public_pool_catalog_excludes_private_dht_models_and_preserves_public_pool_flag() {
+async fn public_pool_models_reach_other_apps_only_by_name_and_with_consent() {
     use crate::registry::{DhtTransport, ModelCapabilities, ModelCid, ModelRegistry};
     use std::collections::HashMap;
     use std::sync::Mutex;
+    use tower::ServiceExt as _;
 
     struct CatalogMemoryDht {
         records: Mutex<HashMap<Vec<u8>, Vec<Vec<u8>>>>,
@@ -4922,8 +4927,12 @@ async fn public_pool_catalog_excludes_private_dht_models_and_preserves_public_po
         advertised_at: now_ms,
         valid_until: now_ms + 300_000,
     };
+    let own_registry = registry.clone();
     let private_caps = sample_caps("private-dht-only:latest", 71);
-    let public_caps = sample_caps("public-shared:latest", 72);
+    let public_caps = ModelCapabilities {
+        context_length: 32_768,
+        ..sample_caps("public-shared:latest", 72)
+    };
     provider_registry
         .advertise_loaded(private_caps.clone())
         .await
@@ -5026,26 +5035,268 @@ async fn public_pool_catalog_excludes_private_dht_models_and_preserves_public_po
     assert_eq!(public_entry["public_pool"], serde_json::json!(true));
     assert_eq!(public_entry["can_request"], serde_json::json!(true));
 
-    // 2. /api/tags must classify `public-shared:latest` as "public-pool", never
-    //    shadowing it as "access_not_confirmed".
-    let tags_resp = send_with_bearer(&app, Method::GET, "/api/tags", None, None).await;
-    assert_eq!(tags_resp.status, StatusCode::OK);
-    let tags = tags_resp.json()["models"].as_array().unwrap().clone();
-    let public_tag = tags
-        .iter()
-        .find(|m| m["name"].as_str() == Some("public-shared:latest"))
-        .expect("public-shared:latest must appear in /api/tags");
-    assert_eq!(
-        public_tag["x_lucid_access"],
-        serde_json::json!("public-pool"),
-        "public model in /api/tags must carry x_lucid_access=public-pool: {public_tag:?}"
-    );
-    assert!(
-        !tags
+    // 2. Other apps see no Public Pool model, and reach none, until the user lets them.
+    let names = |list: &CollectedResponse, key: &str, name: &str| {
+        list.json()[key]
+            .as_array()
+            .unwrap()
             .iter()
-            .any(|m| m["name"].as_str() == Some("private-dht-only:latest")),
-        "private DHT model from a public-pool peer must not leak into /api/tags: {tags:?}"
+            .map(|m| m[name].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let tags = send_with_bearer(&app, Method::GET, "/api/tags", None, None).await;
+    assert_eq!(names(&tags, "models", "name"), Vec::<String>::new());
+    let list = send_with_bearer(&app, Method::GET, "/v1/models", None, None).await;
+    assert_eq!(names(&list, "data", "id"), Vec::<String>::new());
+
+    let chat = |path: &'static str, model: &str, extra: serde_json::Value| {
+        let mut body = serde_json::json!({
+            "model": model,
+            "messages": [{"role": "user", "content": "private words"}],
+            "stream": false,
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let app = app.clone();
+        async move { send_with_bearer(&app, Method::POST, path, None, Some(body)).await }
+    };
+    let none = serde_json::json!({});
+    let public_name = "public-pool/public-shared:latest";
+    let chats = ["/api/chat", "/v1/chat/completions"];
+    let cid = public_caps.model_cid.to_hex();
+    for path in chats {
+        let reply = chat(path, public_name, none.clone()).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+        assert!(reply.text().contains("turned off for other apps"));
+        // A plain name, an exact ID or "auto" never falls back to a stranger.
+        for model in ["public-shared:latest", "auto", cid.as_str()] {
+            let reply = chat(path, model, none.clone()).await;
+            assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{model}");
+            assert!(
+                reply.text().contains("did not choose it"),
+                "{path} {model}: {}",
+                reply.text()
+            );
+        }
+    }
+
+    let enabled = send_with_bearer(
+        &app,
+        Method::POST,
+        "/api/lucid/settings",
+        Some(&token),
+        Some(serde_json::json!({"public_consume_apps_enabled": true})),
+    )
+    .await;
+    assert_eq!(enabled.status, StatusCode::OK);
+    assert_eq!(enabled.json()["public_consume_apps_enabled"], true);
+
+    // 3. Now both lists name it as public, and never leak the private DHT model.
+    let tags = send_with_bearer(&app, Method::GET, "/api/tags", None, None).await;
+    assert_eq!(names(&tags, "models", "name"), [public_name]);
+    assert_eq!(names(&tags, "models", "model"), [public_name]);
+    assert_eq!(tags.json()["models"][0]["x_lucid_access"], "public-pool");
+    let list = send_with_bearer(&app, Method::GET, "/v1/models", None, None).await;
+    assert_eq!(names(&list, "data", "id"), [public_name]);
+    let entry = &list.json()["data"][0];
+    assert_eq!(entry["context_length"], 32_768);
+    assert_eq!(entry["tools"], false);
+    let show = send_with_bearer(
+        &app,
+        Method::POST,
+        "/api/show",
+        None,
+        Some(serde_json::json!({"model": public_name})),
+    )
+    .await;
+    assert_eq!(show.status, StatusCode::OK);
+    assert_eq!(
+        show.json()["capabilities"],
+        serde_json::json!(["completion"])
     );
+
+    // 4. The switch does not bring the fallback back, and tools get a clear answer.
+    let tools = serde_json::json!({"tools": [{
+        "type": "function",
+        "function": {"name": "read_file", "parameters": {"type": "object", "properties": {}}},
+    }]});
+    for path in chats {
+        for model in ["public-shared:latest", "auto", cid.as_str()] {
+            let reply = chat(path, model, none.clone()).await;
+            assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{model}");
+            assert!(
+                reply.text().contains("did not choose it"),
+                "{}",
+                reply.text()
+            );
+        }
+        let reply = chat(path, public_name, tools.clone()).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+        assert!(reply.text().contains("Turn off tools"), "{}", reply.text());
+        // Chosen by name, it is routed to the volunteer (unreachable here).
+        let reply = chat(path, public_name, none.clone()).await;
+        assert!(reply.status.is_server_error());
+        assert!(
+            !reply.text().contains("did not choose it"),
+            "{}",
+            reply.text()
+        );
+    }
+    for (path, body) in [
+        (
+            "/api/generate",
+            serde_json::json!({"model": public_name, "prompt": "hi"}),
+        ),
+        (
+            "/api/embed",
+            serde_json::json!({"model": public_name, "input": "hi"}),
+        ),
+    ] {
+        let reply = send_with_bearer(&app, Method::POST, path, None, Some(body)).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{path}");
+        assert!(reply.text().contains("chat requests only"));
+    }
+    let reply = send_with_bearer(
+        &app,
+        Method::POST,
+        "/api/generate",
+        None,
+        Some(serde_json::json!({"model": "public-shared:latest", "prompt": "hi"})),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(reply.text().contains("did not choose it"));
+    let path = format!("/v1/models?model={public_name}");
+    let ready = send_with_bearer(&app, Method::GET, &path, None, None).await;
+    assert_eq!(ready.status, StatusCode::OK);
+    assert_eq!(names(&ready, "data", "id"), [public_name]);
+    assert_eq!(ready.json()["data"][0]["context_length"], 32_768);
+    assert_eq!(ready.json()["data"][0]["tools"], false);
+    let path = "/v1/models?model=public-pool/not-offered";
+    let ready = send_with_bearer(&app, Method::GET, path, None, None).await;
+    assert_eq!(ready.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(ready.text().contains("No volunteer offers"));
+    let ready = send_with_bearer(&app, Method::GET, "/v1/models?model=auto", None, None).await;
+    assert_eq!(ready.status, StatusCode::SERVICE_UNAVAILABLE);
+    // An Ollama client finds the reason in `error`.
+    let reply = chat("/api/chat", "auto", none.clone()).await;
+    let error = reply.json()["error"].as_str().unwrap().to_owned();
+    assert!(error.contains("did not choose it"), "{error}");
+
+    // 5. A request marked private stays private, whatever else it asks for.
+    for path in chats {
+        for (model, choice) in [
+            (public_name, None),
+            (public_name, Some(HEADER_PUBLIC_ONLY)),
+            ("public-shared:latest", Some(HEADER_PUBLIC_ONLY)),
+        ] {
+            let mut request = Request::builder()
+                .method(Method::POST)
+                .uri(path)
+                .header(header::HOST, "127.0.0.1:11434")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(HEADER_NO_PUBLIC_FALLBACK, "true");
+            if let Some(choice) = choice {
+                request = request.header(choice, "true");
+            }
+            let body = serde_json::json!({
+                "model": model,
+                "messages": [{"role": "user", "content": "private words"}],
+            });
+            let reply = app
+                .clone()
+                .oneshot(request.body(Body::from(body.to_string())).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(reply.status(), StatusCode::BAD_REQUEST, "{path} {model}");
+        }
+    }
+
+    // 6. Another volunteer offers the same model with less context: either may
+    //    answer, so the smaller one is shown. A different model under the same
+    //    name takes the name off the list, as the router refuses it.
+    let same_model = ModelCapabilities {
+        context_length: 4096,
+        ..public_caps.clone()
+    };
+    let other_model = sample_caps("public-shared:latest", 73);
+    let mut volunteers = vec![provider_peer];
+    for (caps, listed) in [(same_model, true), (other_model, false)] {
+        let volunteer = NodeIdentity::generate();
+        let volunteer_registry = ModelRegistry::new(volunteer.clone(), dht.clone());
+        volunteer_registry.set_dht_publish_enabled(false);
+        volunteer_registry
+            .advertise_loaded(caps.clone())
+            .await
+            .unwrap();
+        assert!(volunteer_registry
+            .publish_public_catalog(&crate::node_config::NodeConfig {
+                public_donate_enabled: true,
+                approved_provide_models: vec![caps.model_id.clone()],
+                ..Default::default()
+            })
+            .await
+            .unwrap());
+        volunteers.push(
+            crate::registry::peer_id_from_ed25519_pubkey(&volunteer.verifying_key().to_bytes())
+                .unwrap(),
+        );
+        own_registry
+            .refresh_public_pool_peers(
+                phase_net::PeerId::random(),
+                volunteers
+                    .iter()
+                    .map(|peer_id| phase_net::discovery::RendezvousPeer {
+                        namespace: phase_net::discovery::PUBLIC_POOL_NAMESPACE.into(),
+                        peer_id: *peer_id,
+                        addresses: vec!["/ip4/127.0.0.1/tcp/12345".parse().unwrap()],
+                        ttl_seconds: 120,
+                    })
+                    .collect(),
+            )
+            .await;
+        assert_eq!(
+            own_registry.public_pool_offers().await.len(),
+            volunteers.len()
+        );
+        let list = send_with_bearer(&app, Method::GET, "/v1/models", None, None).await;
+        let tags = send_with_bearer(&app, Method::GET, "/api/tags", None, None).await;
+        let path = format!("/v1/models?model={public_name}");
+        let ready = send_with_bearer(&app, Method::GET, &path, None, None).await;
+        if listed {
+            assert_eq!(names(&list, "data", "id"), [public_name]);
+            assert_eq!(names(&tags, "models", "name"), [public_name]);
+            assert_eq!(list.json()["data"][0]["context_length"], 4096);
+            assert_eq!(ready.json()["data"][0]["context_length"], 4096);
+        } else {
+            let public = |names: Vec<String>| names.iter().any(|name| name == public_name);
+            assert!(!public(names(&list, "data", "id")));
+            assert!(!public(names(&tags, "models", "name")));
+            assert_eq!(ready.status, StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
+}
+
+#[test]
+fn a_public_model_name_is_recognised_only_by_its_prefix() {
+    assert_eq!(
+        public_model_alias("public-pool/qwen:latest"),
+        Some("qwen:latest")
+    );
+    assert_eq!(public_model_alias("Public-Pool/qwen"), Some("qwen"));
+    for model in [
+        "qwen",
+        "public-pool",
+        "public-pool-qwen",
+        "auto",
+        "",
+        "é/qwen",
+    ] {
+        assert_eq!(public_model_alias(model), None, "{model}");
+    }
+    // No real model can take such a name.
+    assert!(crate::registry::normalize_model_alias("public-pool/qwen").is_err());
 }
 
 #[tokio::test]

@@ -2478,6 +2478,7 @@
       providing_enabled?: boolean;
       cluster_enabled?: boolean;
       public_consume_enabled?: boolean;
+      public_consume_apps_enabled?: boolean;
       public_donate_enabled?: boolean;
       public_donate_cluster_models?: boolean;
       public_donate_bridged_capabilities?: boolean;
@@ -7140,6 +7141,33 @@
                   {overview.status.public_consume_enabled ? "On" : "Off"}
                 </button>
               </div>
+              <!-- An engine that doesn't report this setting doesn't have it. -->
+              {#if overview.status.public_consume_enabled && overview.status.public_consume_apps_enabled !== undefined}
+                <div class="divider"></div>
+                <div class="toggle-row">
+                  <div>
+                    <div class="row-label" id="public-apps-label">Let other apps use the Public Pool</div>
+                    <div class="row-help">
+                      Apps such as Open WebUI then also list community models, with names that start with <span class="mono">public-pool/</span>. A volunteer's computer can read what you send to those models. All other model names stay on this computer and your Trusted Circle.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    aria-labelledby="public-apps-label"
+                    aria-pressed={overview.status.public_consume_apps_enabled}
+                    disabled={busy}
+                    onclick={() =>
+                      handleTogglePolicy(
+                        { public_consume_apps_enabled: !overview?.status.public_consume_apps_enabled },
+                        overview?.status.public_consume_apps_enabled
+                          ? "Public Pool models are hidden from other apps"
+                          : "Other apps can now choose Public Pool models"
+                      )}
+                  >
+                    {overview.status.public_consume_apps_enabled ? "On" : "Off"}
+                  </button>
+                </div>
+              {/if}
               {#if !clientOnlyMode}
                 <div class="row-help">
                   Contributing this computer to the Public Pool is in

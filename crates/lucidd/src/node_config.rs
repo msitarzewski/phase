@@ -187,6 +187,11 @@ pub struct NodeConfig {
     /// Independent of sharing within the Trusted Circle.
     #[serde(default)]
     pub public_consume_enabled: bool,
+    /// Explicit consent for other apps on this computer (Open WebUI, OpenCode)
+    /// to choose Public Pool models. Does nothing without
+    /// `public_consume_enabled`.
+    #[serde(default)]
+    pub public_consume_apps_enabled: bool,
     /// Explicit consent to donate approved whole-model text capacity to the
     /// public pool. Never inferred from private sharing or clustering.
     #[serde(default)]
@@ -298,6 +303,7 @@ impl Default for NodeConfig {
             onboarding_completed: false,
             providing_enabled: false,
             public_consume_enabled: false,
+            public_consume_apps_enabled: false,
             public_donate_enabled: false,
             public_donate_cluster_models: false,
             public_donate_bridged_capabilities: false,
@@ -602,6 +608,12 @@ impl NodeConfigStore {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .public_consume_enabled
+    }
+
+    /// Whether other apps may choose Public Pool models: both switches are on.
+    pub fn public_consume_apps_enabled(&self) -> bool {
+        let config = self.config.read().unwrap_or_else(|e| e.into_inner());
+        config.public_consume_enabled && config.public_consume_apps_enabled
     }
 
     pub fn public_donate_enabled(&self) -> bool {
@@ -954,6 +966,26 @@ mod tests {
         assert!(config.public_donate_enabled());
         assert!(!config.providing_enabled);
         assert!(!config.cluster_enabled);
+    }
+
+    #[test]
+    fn other_apps_need_their_own_consent_for_the_public_pool() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("node.toml");
+        let store = NodeConfigStore::load_or_default(Some(path.clone())).unwrap();
+        // Someone who already uses the pool in LUCID has not agreed to this.
+        store.set_public_consume_enabled(true).unwrap();
+        assert!(!store.public_consume_apps_enabled());
+        store
+            .update(|cfg| {
+                cfg.public_consume_apps_enabled = true;
+                Ok(())
+            })
+            .unwrap();
+        let store = NodeConfigStore::load_or_default(Some(path)).unwrap();
+        assert!(store.public_consume_apps_enabled());
+        store.set_public_consume_enabled(false).unwrap();
+        assert!(!store.public_consume_apps_enabled());
     }
 
     #[test]

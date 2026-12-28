@@ -10,7 +10,9 @@ use std::{
 
 use anyhow::{bail, Context, Result};
 use clap::Args;
-use lucidd::ollama::{HEADER_LOCAL_ONLY, HEADER_LUCID_SERVER, HEADER_RESOLVED_MODEL};
+use lucidd::ollama::{
+    public_model_alias, HEADER_LOCAL_ONLY, HEADER_LUCID_SERVER, HEADER_RESOLVED_MODEL,
+};
 use reqwest::{Client, StatusCode, Url};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -166,8 +168,10 @@ async fn preflight(client: &Client, base: &Url, args: &LaunchArgs) -> Result<Rea
     Ok(model)
 }
 
+/// Public Pool models are left out: they refuse tools, and agents always send them.
 fn is_valid_ready_model(model: &ReadyModel) -> bool {
     !model.id.trim().is_empty()
+        && public_model_alias(&model.id).is_none()
         && model.context_length > 0
         && model.max_output_tokens > 0
         && model.max_output_tokens <= model.context_length
@@ -381,6 +385,9 @@ pub(super) async fn run(agent: Agent, args: LaunchArgs) -> Result<()> {
         bail!("Claude Code needs an Anthropic Messages API (/v1/messages), which this LUCID daemon does not expose. Use `lucidd pi` or `lucidd opencode`");
     }
     validate_extra(agent, &args.extra)?;
+    if public_model_alias(&args.model).is_some() {
+        bail!("--model cannot be a Public Pool model. Coding agents need tools, so choose a model on this computer or in your Trusted Circle");
+    }
     lucidd::registry::normalize_model_alias(&args.model).context("invalid --model name")?;
     let client = Client::builder()
         .no_proxy()
@@ -687,6 +694,35 @@ mod tests {
             std::env::split_paths(&path).collect::<Vec<_>>(),
             [bin, inherited[0].clone(), inherited[1].clone()]
         );
+    }
+
+    #[tokio::test]
+    async fn coding_agents_never_get_public_pool_models() {
+        let model = |id: &str| ReadyModel {
+            id: id.into(),
+            context_length: 8192,
+            max_output_tokens: 4096,
+            tools: true,
+        };
+        let catalog = merge_catalog(
+            &model("home:latest"),
+            vec![model("public-pool/qwen:latest"), model("circle:latest")],
+        );
+        let ids: Vec<_> = catalog.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, ["home:latest", "circle:latest"]);
+
+        // Refused with the reason, before anything is contacted.
+        for name in ["public-pool/qwen", "Public-Pool/qwen:latest"] {
+            let args = LaunchArgs {
+                endpoint: None,
+                model: name.into(),
+                local_only: false,
+                print_env: true,
+                extra: Vec::new(),
+            };
+            let error = run(Agent::Pi, args).await.unwrap_err().to_string();
+            assert!(error.contains("Coding agents need tools"), "{error}");
+        }
     }
 
     #[test]
