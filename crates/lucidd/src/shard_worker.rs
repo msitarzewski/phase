@@ -2806,7 +2806,7 @@ struct ManagedRpcServer {
     /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Dropping it terminates the
     /// server, which is what a lucidd crash does when the last handle closes.
     #[cfg(windows)]
-    job: Option<win_job::ManagedRpcJob>,
+    job: Option<win_job::KillOnCloseJob>,
     port: u16,
     /// Number of `Accepted client connection` lines the server has logged.
     accepted: tokio::sync::watch::Receiver<u64>,
@@ -2825,23 +2825,25 @@ impl Drop for ManagedRpcServer {
     }
 }
 
-/// Windows Job Object holding the managed server with
-/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: when lucidd exits or crashes and the
-/// last handle closes, Windows terminates every process in the job, so the
-/// unauthenticated `ggml-rpc-server` never outlives the bridge in front of it.
+/// Windows Job Object holding one child server with
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: when lucidd exits, crashes or is
+/// force-stopped and the last handle closes, Windows terminates every process
+/// in the job. The unauthenticated `ggml-rpc-server` never outlives the bridge
+/// in front of it, and `llama-server` never keeps a model in memory without
+/// lucidd (`crate::worker_llama`).
 ///
 /// The Job Object API has no safe wrapper in this workspace, so this module
 /// alone is exempt from lucidd's crate-wide `#![deny(unsafe_code)]` (SEC-11,
 /// L7). Keep it to these kernel32 calls.
 #[cfg(windows)]
 #[allow(unsafe_code)]
-mod win_job {
+pub(crate) mod win_job {
     use anyhow::{Context, Result};
     use tokio::process::Child;
 
-    pub(super) struct ManagedRpcJob(isize);
+    pub(crate) struct KillOnCloseJob(isize);
 
-    impl Drop for ManagedRpcJob {
+    impl Drop for KillOnCloseJob {
         fn drop(&mut self) {
             // Closing the last handle of a kill-on-close job terminates it.
             unsafe {
@@ -2850,7 +2852,7 @@ mod win_job {
         }
     }
 
-    pub(super) fn create_kill_on_close_job() -> Result<ManagedRpcJob> {
+    pub(crate) fn create_kill_on_close_job() -> Result<KillOnCloseJob> {
         use windows_sys::Win32::System::JobObjects::{
             CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -2859,9 +2861,9 @@ mod win_job {
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             if job.is_null() {
                 return Err(std::io::Error::last_os_error())
-                    .context("create the ggml-rpc-server job object");
+                    .context("create a kill-on-close job object");
             }
-            let job = ManagedRpcJob(job as isize);
+            let job = KillOnCloseJob(job as isize);
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             let size = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
@@ -2873,7 +2875,7 @@ mod win_job {
             );
             if set == 0 {
                 return Err(std::io::Error::last_os_error())
-                    .context("set JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE on the ggml-rpc-server job");
+                    .context("set JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE on the job object");
             }
             Ok(job)
         }
@@ -2881,7 +2883,7 @@ mod win_job {
 
     /// Test helper: `true` while `pid` names a live (not exited) process.
     #[cfg(test)]
-    pub(super) fn process_is_alive(pid: u32) -> bool {
+    pub(crate) fn process_is_alive(pid: u32) -> bool {
         use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
         use windows_sys::Win32::System::Threading::{
             GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -2898,15 +2900,15 @@ mod win_job {
         }
     }
 
-    pub(super) fn assign_to_rpc_job(job: &ManagedRpcJob, child: &Child) -> Result<()> {
+    pub(crate) fn assign_to_job(job: &KillOnCloseJob, child: &Child) -> Result<()> {
         use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
         let process = child
             .raw_handle()
-            .context("ggml-rpc-server has no process handle to assign to its job")?;
+            .context("the child has no process handle to assign to its job")?;
         let assigned = unsafe { AssignProcessToJobObject(job.0 as _, process as _) };
         if assigned == 0 {
             return Err(std::io::Error::last_os_error())
-                .context("assign ggml-rpc-server to its kill-on-close job");
+                .context("assign the child to its kill-on-close job");
         }
         Ok(())
     }
@@ -2914,7 +2916,7 @@ mod win_job {
     /// Test helper: a real handle that is not a Job Object, so
     /// `AssignProcessToJobObject` fails the way an unusable job would.
     #[cfg(test)]
-    pub(super) fn non_job_handle_for_test() -> Result<ManagedRpcJob> {
+    pub(crate) fn non_job_handle_for_test() -> Result<KillOnCloseJob> {
         use windows_sys::Win32::System::Threading::{
             OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
         };
@@ -2924,7 +2926,7 @@ mod win_job {
             return Err(std::io::Error::last_os_error())
                 .context("open a non-job handle for the assignment failure test");
         }
-        Ok(ManagedRpcJob(handle as isize))
+        Ok(KillOnCloseJob(handle as isize))
     }
 }
 
@@ -3117,11 +3119,11 @@ async fn cluster_enabled_becomes(node_config: &NodeConfigStore, enabled: bool, e
 /// so its loopback port and GPU context are released.
 #[cfg(windows)]
 async fn assign_spawned_rpc_child_to_job(
-    job: &win_job::ManagedRpcJob,
+    job: &win_job::KillOnCloseJob,
     child: &mut Child,
     port: u16,
 ) -> Result<()> {
-    if let Err(error) = win_job::assign_to_rpc_job(job, child) {
+    if let Err(error) = win_job::assign_to_job(job, child) {
         if let Err(kill_error) = child.start_kill() {
             tracing::warn!(
                 %kill_error,
@@ -3146,7 +3148,7 @@ async fn assign_spawned_rpc_child_to_job(
                 // Termination was already requested by `start_kill` above.
             }
         }
-        return Err(error);
+        return Err(error.context("ggml-rpc-server cannot run outside its job"));
     }
     Ok(())
 }
@@ -4827,7 +4829,7 @@ export PHASE_FAKE_GGML_RPC_BIND_DELAY_MS={bind_delay}
                 .await
                 .expect_err("a non-job handle cannot take the process");
             assert!(
-                format!("{error:#}").contains("assign ggml-rpc-server"),
+                format!("{error:#}").contains("ggml-rpc-server cannot run outside its job"),
                 "{error:#}"
             );
             assert!(
