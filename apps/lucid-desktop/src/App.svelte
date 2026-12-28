@@ -68,6 +68,7 @@
   } from "./lib/monitorChart";
   import ChatPanel from "./lib/ChatPanel.svelte";
   import LumenControls from "./lib/LumenControls.svelte";
+  import MonitorWindow from "./lib/MonitorWindow.svelte";
   import { lumenApi, type LumenProfile, type LumenStatus } from "./lib/lumenClient";
   import {
     capabilityApi,
@@ -717,6 +718,7 @@
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let unlistenDeepLink: (() => void) | null = null;
   let unlistenPopoverAction: (() => void) | null = null;
+  let unlistenMonitorPanel: (() => void) | null = null;
 
   $effect(() => {
     if (
@@ -1052,6 +1054,7 @@
     }
   }
 
+  let monitorPanelOpen = $state(false);
   let servingActivity = $state<ServingActivitySummary | null>(null);
   let servingPollTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -1144,6 +1147,15 @@
       .then((t) => {
         themePref = t;
         applyDocumentTheme(t);
+      })
+      .catch(() => {});
+    unlistenMonitorPanel = await listen<boolean>("lucid-monitor-panel", (event) => {
+      monitorPanelOpen = event.payload === true;
+    });
+    void lucidApi
+      .getMonitorPanelOpen()
+      .then((open) => {
+        if (open) monitorPanelOpen = true;
       })
       .catch(() => {});
     unlistenBootStage = await listen<BootStageEvent>("lucid-boot-stage", (event) => {
@@ -1251,6 +1263,7 @@
     if (unlistenBootStage) unlistenBootStage();
     if (unlistenDeepLink) unlistenDeepLink();
     if (unlistenPopoverAction) unlistenPopoverAction();
+    if (unlistenMonitorPanel) unlistenMonitorPanel();
   });
 
   function handleWindowPointerDown(event: MouseEvent) {
@@ -2651,6 +2664,15 @@
     }
   }
 
+  async function handleCloseMonitorPanel() {
+    monitorPanelOpen = false;
+    try {
+      await lucidApi.closeMonitorPanel();
+    } catch (err) {
+      errorBanner = err instanceof Error ? err.message : String(err);
+    }
+  }
+
   async function handleThemeChange(next: ThemePreference) {
     if (next === themePref || savingTheme) return;
     const prev = themePref;
@@ -3807,7 +3829,7 @@
   {/if}
 
   <!-- Pure full-window Chat workspace (primary experience) -->
-  <main class="consumer-stage">
+  <main class="consumer-stage" class:with-monitor={monitorPanelOpen}>
     {#if chatModels.length > 0 || imageWorkspace}
       <ChatPanel
         models={chatModels}
@@ -4126,6 +4148,11 @@
           </div>
         </div>
       </div>
+    {/if}
+    {#if monitorPanelOpen}
+      <aside class="monitor-panel" aria-label="Activity Monitor">
+        <MonitorWindow docked onClose={handleCloseMonitorPanel} />
+      </aside>
     {/if}
   </main>
 
@@ -8219,6 +8246,7 @@
     display: flex;
     flex-direction: column;
     flex: 1;
+    min-width: 0;
     min-height: 0;
     height: 100%;
   }
@@ -10673,8 +10701,22 @@
     flex: 1;
     min-height: 0;
     display: flex;
-    flex-direction: column;
     background: var(--bg);
+  }
+
+  .monitor-panel {
+    flex: 0 0 clamp(300px, 30%, 420px);
+    min-width: 0;
+    /* Ends above the footer, which lies over the bottom of the window. */
+    margin-bottom: 30px;
+    border-left: 1px solid var(--border);
+  }
+
+  /* Leaves the chat more room when both side panels are open in a small window. */
+  @media (max-width: 960px) {
+    .consumer-stage.with-monitor :global(.history-sidebar) {
+      width: 204px;
+    }
   }
 
   .consumer-empty {

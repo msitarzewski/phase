@@ -1241,9 +1241,8 @@ impl Router {
         let known_public = public_offers
             .iter()
             .any(|(_, caps)| virtual_alias || matches_requested(caps));
-        let cache_only = public_fallback_possible && (requested_cid.is_some() || known_public);
         let mut offers = self.chat_model_offers(&authorized).await;
-        if cache_only {
+        if public_fallback_possible && (requested_cid.is_some() || known_public) {
             // The private single-key cache may know an exact model even if
             // it is absent from the publisher catalog. It is still checked
             // against current Trusted Circle authorization before ranking.
@@ -1254,14 +1253,13 @@ impl Router {
             }
         }
         // Catalog refresh is bounded and only needed when the current
-        // snapshot cannot satisfy a private selection. A public-eligible
-        // CID or known public model must never initiate primary discovery.
+        // snapshot cannot satisfy a private selection. It asks for the
+        // circle's general lists, never for the requested model, so it is
+        // also safe for a CID or a model the Public Pool offers.
         let exact = offers.iter().any(|(_, caps)| matches_requested(caps));
-        if !cache_only
-            && !offers.iter().any(|(_, caps)| {
-                eligible(caps) && ((virtual_alias && !exact) || matches_requested(caps))
-            })
-        {
+        if !offers.iter().any(|(_, caps)| {
+            eligible(caps) && ((virtual_alias && !exact) || matches_requested(caps))
+        }) {
             let _ = self.registry.discover_network_models().await;
             offers = self.chat_model_offers(&authorized).await;
         }
@@ -1657,8 +1655,8 @@ impl Router {
         let lookup = if public_fallback_possible && (requested_cid.is_some() || known_public) {
             // A text request for a CID (even a cold/unknown one) or a known
             // public alias must never reveal that key to the persistent
-            // transport. Local and cached Trusted Circle routes win first.
-            self.registry.cached_peers_by_model_id(remote_alias).await
+            // transport. Local and Trusted Circle routes win first.
+            self.circle_peers_without_model_lookup(remote_alias).await
         } else {
             self.registry.find_peers_by_model_id(remote_alias).await
         };
@@ -1780,6 +1778,27 @@ impl Router {
             },
             None,
         )
+    }
+
+    /// Peers for a model or CID, found without asking the persistent transport
+    /// for that model. When no Trusted Circle peer is cached for it, the
+    /// circle's general model lists are refreshed once; those requests do not
+    /// say which model is wanted.
+    async fn circle_peers_without_model_lookup(
+        &self,
+        model_id: &str,
+    ) -> anyhow::Result<Vec<(PeerId, ModelCapabilities)>> {
+        let cached = self.registry.cached_peers_by_model_id(model_id).await;
+        let issuers = self.authorized_issuers();
+        if cached.as_ref().is_ok_and(|peers| {
+            peers
+                .iter()
+                .any(|(peer, _)| self.peer_tier(peer, &issuers) == Some(PeerTier::TrustedCircle))
+        }) {
+            return cached;
+        }
+        let _ = self.registry.discover_network_models().await;
+        self.registry.cached_peers_by_model_id(model_id).await
     }
 
     fn authorized_issuers(&self) -> HashSet<PeerId> {

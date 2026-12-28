@@ -1127,6 +1127,9 @@ export const lucidApi = {
   takeoverExistingEngine: () => invoke<OverviewPayload>("takeover_existing_engine"),
   getTelemetry: () => invoke<TelemetryPayload>("get_telemetry"),
   openMonitorWindow: () => invoke<void>("open_monitor_window"),
+  getMonitorPanelOpen: () => invoke<boolean>("get_monitor_panel_open"),
+  closeMonitorPanel: () => invoke<void>("close_monitor_panel"),
+  setMonitorDocked: (docked: boolean) => invoke<void>("set_monitor_docked", { docked }),
   setMonitorAlwaysOnTop: (alwaysOnTop: boolean) =>
     invoke<void>("set_monitor_always_on_top", { alwaysOnTop }),
   getTheme: () => invoke<ThemePreference>("get_theme"),

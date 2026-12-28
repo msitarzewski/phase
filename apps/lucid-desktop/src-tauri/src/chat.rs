@@ -838,7 +838,8 @@ async fn chat_refusal(mut response: Response, local_only: bool) -> &'static str 
         "This Public Pool volunteer is temporarily paused after a health check. Pick another model or try again shortly."
     } else if (status == StatusCode::BAD_REQUEST || status == StatusCode::SERVICE_UNAVAILABLE)
         && (body.contains("public-pool requests accept whole-model text-only")
-            || body.contains("public pool accepts whole-model text-only"))
+            || body.contains("public pool accepts whole-model text-only")
+            || body.contains("Public Pool models answer plain text only"))
     {
         "Public Pool chats are text-only. Remove images or tools, or switch to a local or Trusted Circle model."
     } else if local_only
@@ -1615,6 +1616,11 @@ mod tests {
             (
                 "503 Service Unavailable",
                 "router refused: public pool accepts whole-model text-only jobs",
+                "Public Pool chats are text-only. Remove images or tools, or switch to a local or Trusted Circle model.",
+            ),
+            (
+                "400 Bad Request",
+                "Public Pool models answer plain text only. Turn off tools and images for this model, or pick a model on this computer or in your Trusted Circle.",
                 "Public Pool chats are text-only. Remove images or tools, or switch to a local or Trusted Circle model.",
             ),
         ];

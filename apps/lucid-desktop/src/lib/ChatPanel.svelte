@@ -6919,6 +6919,7 @@
   .chat-shell {
     display: flex;
     flex: 1;
+    min-width: 0;
     min-height: 0;
     background: var(--bg);
     border: 1px solid var(--border);
