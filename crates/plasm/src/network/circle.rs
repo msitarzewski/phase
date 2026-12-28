@@ -1826,6 +1826,11 @@ mod tests {
             !grants.reload_from(&path).unwrap(),
             "unchanged config is a no-op"
         );
+
+        std::fs::write(&path, b"{ not json").unwrap();
+        assert!(grants.reload_from(&path).is_err());
+        assert_eq!(grants.snapshot(), CircleWasmPolicy::disabled());
+        assert!(!grants.snapshot().permits(&key, &module));
     }
 
     #[test]
