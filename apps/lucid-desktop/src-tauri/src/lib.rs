@@ -43,7 +43,6 @@ use tauri::{
     WindowEvent,
 };
 use tauri_plugin_deep_link::DeepLinkExt;
-use tauri_plugin_opener::OpenerExt;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
@@ -3181,11 +3180,7 @@ fn resolve_about_link_url(key: &str) -> Result<&'static str> {
 }
 
 #[tauri::command]
-async fn open_about_link(
-    window: tauri::WebviewWindow,
-    app: AppHandle,
-    key: String,
-) -> Result<(), String> {
+async fn open_about_link(window: tauri::WebviewWindow, key: String) -> Result<(), String> {
     require_main_window(&window)?;
     if configured_tor_socks5_proxy()
         .map_err(|e| e.to_string())?
@@ -3194,15 +3189,12 @@ async fn open_about_link(
         return Err("External links are disabled in Tor mode. Copy the URL instead.".to_string());
     }
     let url = resolve_about_link_url(key.trim()).map_err(|e| e.to_string())?;
-    app.opener()
-        .open_url(url, None::<&str>)
-        .map_err(|e| format!("Failed to open browser: {e}"))
+    open::that_detached(url).map_err(|e| format!("Failed to open browser: {e}"))
 }
 
 #[tauri::command]
 async fn open_chat(
     window: tauri::WebviewWindow,
-    app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
     model_id: String,
 ) -> Result<(), String> {
@@ -3210,9 +3202,7 @@ async fn open_chat(
     let prefs = ctrl.prefs.lock().await.clone();
     let target =
         build_chat_launch_url(&prefs.chat_app_url, &model_id).map_err(|e| e.to_string())?;
-    app.opener()
-        .open_url(target, None::<&str>)
-        .map_err(|e| e.to_string())
+    open::that_detached(target).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -5163,11 +5153,6 @@ pub fn run() {
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(
-            tauri_plugin_opener::Builder::new()
-                .open_js_links_on_click(false)
-                .build(),
-        )
         .plugin(tauri_plugin_deep_link::init())
         .manage(controller)
         .setup(move |app| {
