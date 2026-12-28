@@ -212,6 +212,17 @@ fn spin_request(provider: &Provider) -> CircleWasmRequest {
     request
 }
 
+/// Withdrawing authority ends the job either way: `Refused` when it lands
+/// before the first reply frame, `Failed` after it.
+fn assert_revoked<T: std::fmt::Debug>(result: Result<T, CircleWasmError>) {
+    match result {
+        Err(CircleWasmError::Refused(reason) | CircleWasmError::Failed(reason)) => {
+            assert_eq!(reason, REVOKED_REASON);
+        }
+        other => panic!("expected a revoked job, got {other:?}"),
+    }
+}
+
 fn refusal(result: Result<CircleWasmReport, CircleWasmError>) -> String {
     match result {
         Err(CircleWasmError::Refused(reason)) => reason,
@@ -436,10 +447,7 @@ async fn live_revocation_stops_in_flight_guest_and_reenable_recovers() {
             provider.grants.set_sharing(false);
             started
         });
-        assert_eq!(
-            result.unwrap_err(),
-            CircleWasmError::Failed(REVOKED_REASON.into())
-        );
+        assert_revoked(result);
         assert!(revoked_in.elapsed() < Duration::from_secs(5));
         provider.wait_active(0).await;
         assert_eq!(
@@ -466,10 +474,7 @@ async fn live_revocation_stops_in_flight_guest_and_reenable_recovers() {
                 .grants
                 .revoke_submitter(&key_hex(&requester.identity)));
         });
-        assert_eq!(
-            result.unwrap_err(),
-            CircleWasmError::Failed(REVOKED_REASON.into())
-        );
+        assert_revoked(result);
         provider.wait_active(0).await;
         assert_eq!(
             refusal(
