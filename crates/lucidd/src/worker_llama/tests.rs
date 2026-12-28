@@ -1333,6 +1333,50 @@ async fn dropping_the_loaded_model_handle_kills_the_supervised_child() {
     assert!(!worker.inner.ports_in_use.lock().unwrap().contains(&port));
 }
 
+/// A force-stopped lucidd runs no destructors, so `kill_on_drop` never fires;
+/// Windows only closes its handles. Closing just the job handle here is that
+/// case, and it must be enough to end `llama-server`.
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_llama_server_ends_when_lucidd_is_force_stopped() {
+    let mut cmd = Command::new("ping.exe");
+    cmd.args(["-n", "600", "127.0.0.1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut server = spawn_llama_child(cmd).expect("spawn stand-in child");
+    let pid = server.child.id().expect("child pid");
+    let job = server._job.take().expect("the child starts inside its job");
+    assert!(crate::shard_worker::win_job::process_is_alive(pid));
+
+    drop(job);
+    timeout(Duration::from_secs(5), server.wait())
+        .await
+        .expect("closing the job ends the child")
+        .expect("reap the child");
+    assert!(!crate::shard_worker::win_job::process_is_alive(pid));
+}
+
+/// A `llama-server` that exits at once may be gone before it can join a job.
+/// That is not a spawn error: the caller still gets it and reports why it exited.
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_llama_server_that_exits_at_once_is_still_returned() {
+    let mut cmd = Command::new("cmd.exe");
+    cmd.args(["/C", "exit 7"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut server = spawn_llama_child(cmd).expect("an early exit is not a spawn error");
+    let status = timeout(Duration::from_secs(5), server.wait())
+        .await
+        .expect("the stand-in exits")
+        .expect("reap the child");
+    assert_eq!(status.code(), Some(7));
+}
+
 #[test]
 fn residency_reports_only_a_healthy_current_child() {
     let residency = Residency::healthy("alpha", false, false, SystemTime::now());

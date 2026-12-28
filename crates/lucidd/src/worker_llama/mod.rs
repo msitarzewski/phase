@@ -3089,8 +3089,8 @@ fn llama_server_command(
     // signal targeted at lucidd doesn't propagate willy-nilly through
     // the subprocess tree, but adding the `libc` dependency just for
     // that is overkill — `kill_on_drop(true)` plus an explicit
-    // `child.kill()` in the supervisor already handles every failure
-    // mode we care about in practice.
+    // `child.kill()` in the supervisor stops it while lucidd runs, and
+    // `spawn_llama_child` ties it to lucidd's own exit.
     cmd.kill_on_drop(true);
     Ok(cmd)
 }
@@ -3154,7 +3154,8 @@ const MAX_RECENT_STDERR_LINES: usize = 16;
 
 type StderrRing = Arc<std::sync::Mutex<std::collections::VecDeque<String>>>;
 
-/// Owned `llama-server` child paired with its Unix lifeline pipe write end.
+/// Owned `llama-server` child paired with what ends it when lucidd does: the
+/// Unix lifeline pipe write end, or the Windows kill-on-close job.
 /// Holding `lifeline` separately from `Child` is essential because Tokio's
 /// `Child::wait()` drops `Child::stdin` before waiting; keeping it here keeps
 /// the lifeline alive across supervision while guaranteeing immediate SIGKILL
@@ -3162,11 +3163,16 @@ type StderrRing = Arc<std::sync::Mutex<std::collections::VecDeque<String>>>;
 struct ManagedLlamaChild {
     child: Child,
     lifeline: Option<tokio::process::ChildStdin>,
+    /// Never read, only held: Windows closes the handle however lucidd ends
+    /// (the desktop app force-stops it when a reply is still streaming at
+    /// quit), and closing it terminates `llama-server`.
+    #[cfg(windows)]
+    _job: Option<crate::shard_worker::win_job::KillOnCloseJob>,
     recent_stderr: StderrRing,
 }
 
 impl ManagedLlamaChild {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn unmanaged(child: Child) -> Self {
         Self {
             child,
@@ -3212,8 +3218,31 @@ impl ManagedLlamaChild {
     }
 }
 
-/// Spawn a configured `llama-server` command under the Unix parent-death
-/// lifeline guard (preserving its program, arguments, and environment).
+/// Put a freshly spawned `llama-server` in its own kill-on-close job. A failure
+/// is logged rather than returned: a child that already exited cannot join a
+/// job, and the caller then reports its stderr, which says why it exited.
+#[cfg(windows)]
+fn hold_in_kill_on_close_job(
+    child: &Child,
+) -> Option<crate::shard_worker::win_job::KillOnCloseJob> {
+    use crate::shard_worker::win_job;
+    let held = win_job::create_kill_on_close_job()
+        .and_then(|job| win_job::assign_to_job(&job, child).map(|()| job));
+    match held {
+        Ok(job) => Some(job),
+        Err(error) => {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                "llama-server is not tied to lucidd and may keep running if lucidd is force-stopped"
+            );
+            None
+        }
+    }
+}
+
+/// Spawn a configured `llama-server` command so that it cannot outlive lucidd:
+/// under the Unix parent-death lifeline guard (preserving its program,
+/// arguments, and environment), or in a Windows kill-on-close job.
 #[allow(unused_mut)]
 fn spawn_llama_child(mut cmd: Command) -> std::io::Result<ManagedLlamaChild> {
     #[cfg(unix)]
@@ -3260,9 +3289,13 @@ fn spawn_llama_child(mut cmd: Command) -> std::io::Result<ManagedLlamaChild> {
     #[cfg(not(unix))]
     {
         let child = cmd.spawn()?;
+        #[cfg(windows)]
+        let job = hold_in_kill_on_close_job(&child);
         Ok(ManagedLlamaChild {
             child,
             lifeline: None,
+            #[cfg(windows)]
+            _job: job,
             recent_stderr: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
         })
     }
