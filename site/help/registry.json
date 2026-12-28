@@ -7,7 +7,7 @@
         {
           "slug": "install",
           "title": "Install LUCID",
-          "summary": "Download, verify, and auto-update LUCID v0.3.0 (latest stable release) on macOS Apple Silicon (Apple-notarized .dmg or CLI with Team ID 7JQGQ7CRH8 pinning), Windows x86_64 (per-user Azure-signed CUDA/Vulkan Desktop setup + managed portable Node.js LTS, or PowerShell CLI), Linux x86_64 & aarch64 (.deb or baseline tarball), or build from source."
+          "summary": "Download, verify, and auto-update LUCID v0.3.11 (latest stable release) on macOS Apple Silicon (Apple-notarized .dmg or CLI with Team ID 7JQGQ7CRH8 pinning), Windows x86_64 (per-user Azure-signed CUDA/Vulkan Desktop setup + managed portable Node.js LTS, or PowerShell CLI), Linux x86_64 & aarch64 (.deb or baseline tarball), or build from source."
         },
         {
           "slug": "first-chat",
@@ -22,7 +22,7 @@
         {
           "slug": "models-and-sharing",
           "title": "Models, Ollama import and sharing your GPU",
-          "summary": "One-click SHA-256-verified Starter Text & Vision GGUF downloads in the unified Models (Text | Images) modal, read-only Ollama and LM Studio discovery, signed hash caching, permission-gated Trusted Circle and opt-in Public Pool sharing, verified P2P pulls, and pinned llama.cpp b12977."
+          "summary": "One-click SHA-256-verified Starter Text & Vision GGUF downloads in the unified Models (Text | Images) modal, read-only Ollama and LM Studio discovery, signed hash caching, permission-gated Trusted Circle and opt-in Public Pool sharing, verified P2P pulls, and pinned llama.cpp b13526."
         }
       ]
     },
@@ -32,7 +32,7 @@
         {
           "slug": "lumen",
           "title": "LUMEN: decentralized image generation and editing",
-          "summary": "Shipping opt-in in LUCID v0.3.0: one-click SHA-256-verified downloads for SD 1.5, FLUX.3 Klein (txt2img + img2img editing), and Qwen-Image 2.1 Turbo inside the unified Models modal, compile-time pinned sd-cli runtimes (70 digests), SlotQueue preemption/arbitration, and Tor & Windows fail-closed gates."
+          "summary": "Shipping opt-in in LUCID v0.3.11: one-click SHA-256-verified downloads for SD 1.5, FLUX.3 Klein (txt2img + img2img editing), and Qwen-Image 2.1 Turbo inside the unified Models modal, compile-time pinned sd-cli runtimes (70 digests), SlotQueue preemption/arbitration, and Tor & Windows fail-closed gates."
         },
         {
           "slug": "plasm",
@@ -52,7 +52,7 @@
         {
           "slug": "workers-and-backends",
           "title": "Workers and GPU backends",
-          "summary": "How llama.cpp b12977 (Metal, CUDA, ROCm, Vulkan, CPU), Apple Silicon MLX, and the echo dev worker isolate keys, strip co-tenant KV caches, run 180s prefill / 30s idle watchdogs, and report /api/ps residency."
+          "summary": "How llama.cpp b13526 (Metal, CUDA, ROCm, Vulkan, CPU), Apple Silicon MLX, and the echo dev worker isolate keys, strip co-tenant KV caches, run 180s prefill / 30s idle watchdogs, and report /api/ps residency."
         },
         {
           "slug": "trusted-circle-sharding",
@@ -97,7 +97,7 @@
         {
           "slug": "architecture-and-crates",
           "title": "Workspace architecture, crates and Plasm",
-          "summary": "The Apache-2.0 Phase substrate powering three flagships (LUCID v0.3.0 AGPL-3.0-or-later, LUMEN shipping opt-in inside LUCID, PLASM Apache-2.0) and Phase Boot renewal, all nine Rust crates (including lumend), #![deny(unsafe_code)], Wasmtime 36 LTS, Desktop security boundaries, and release signing."
+          "summary": "The Apache-2.0 Phase substrate powering three flagships (LUCID v0.3.11 AGPL-3.0-or-later, LUMEN shipping opt-in inside LUCID, PLASM Apache-2.0) and Phase Boot renewal, all nine Rust crates (including lumend), #![deny(unsafe_code)], Wasmtime 36 LTS, Desktop security boundaries, and release signing."
         }
       ]
     }

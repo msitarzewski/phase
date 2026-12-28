@@ -178,7 +178,7 @@ LUCID Desktop (`v0.3.0`) embeds a native **MCP `2026-07-28` dual-era client** in
 
 - **Dual-era protocol negotiation:** Every server probe first attempts stateless single-round-trip **`server/discover`** using `Mcp-Protocol-Version: 2026-07-28` (including `Mcp-Name` header mirroring, self-describing `_meta` envelopes, and MRTR `input_required` result formatting). If the server does not implement `server/discover`, LUCID automatically falls back to legacy MCP (`2025-11-25` through `2024-11-05` `initialize` → `notifications/initialized` → `tools/list`).
 - **Transports:** Supports both **persistent stdio** subprocess sessions (pooled across turns so servers stay warm and cleanly drained on exit or runtime updates) and **Streamable HTTP** endpoints.
-- **Managed portable Node.js LTS (`v24.23.0`):** For `npx`-based servers on machines without a system Node installation, Tools & Skills Hub can install a private portable **Node.js `v24.23.0` LTS** runtime fetched exclusively from `https://nodejs.org` and verified against compile-time SHA-256 hashes (`managed-runtimes.json`).
+- **Managed portable Node.js LTS (`v24.24.0`):** For `npx`-based servers on machines without a system Node installation, Tools & Skills Hub can install a private portable **Node.js `v24.24.0` LTS** runtime fetched exclusively from `https://nodejs.org` and verified against compile-time SHA-256 hashes (`managed-runtimes.json`).
 - **Context-aware output budgeting:** Large MCP tool responses (such as web page DOM snapshots) are budgeted against the active model's context window so multi-step loops avoid silent context overflow.
 - **Tor / TailsOS lock-off:** All external MCP subprocesses, Streamable HTTP servers, and managed runtime downloads are automatically disabled in Tor / TailsOS mode.
 
@@ -224,7 +224,7 @@ Because tool calls can trigger file edits or shell commands inside a coding agen
 1. **Buffered until terminal verification:** While plain assistant text streams immediately, tool-call chunks are reassembled by index, committed into the streaming SHA-256 `CommitmentAccumulator`, and held until the terminal Ed25519 `SignedReceipt` verifies (binding manifest hash, signer/delivering `PeerId`, and exact streamed chunks—both on remote peers *and* locally).
 2. **Signed tool contract (`ToolCallPolicy`):** Before returning tool calls to your client, `lucidd` verifies that every call has a unique non-empty ID, calls only a declared function name, respects `tool_choice` (`auto`, `none`, `required`, or a forced function), and honors `parallel_tool_calls: false` (at most one call per turn). Cancellation never commits a partial call.
 3. **Backend routing & fail-closed bounds:**
-   - Tool requests automatically route only to `llama.cpp` workers (pinned `b12977`, using `llama-server --jinja`). `mlx` and `echo` workers fail closed with `400 Bad Request` on tool requests.
+   - Tool requests automatically route only to `llama.cpp` workers (pinned `b13526`, using `llama-server --jinja`). `mlx` and `echo` workers fail closed with `400 Bad Request` on tool requests.
    - `store: false` is accepted on `/v1/chat/completions`; `store: true` is rejected with `400 Bad Request` (LUCID never stores server-side conversation transcripts).
    - Shared fail-closed bounds: up to `64` tools per request, `32` tool calls per message/turn, `4 KiB` tool descriptions, `16 KiB` / depth-`16` schemas (`64 KiB` total), `32 KiB` arguments per call (`128 KiB` per turn), and `1.5 MiB` combined input locally (`4 MiB` HTTP body cap) vs `256 KiB` when relayed to a peer.
 
