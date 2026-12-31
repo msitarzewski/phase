@@ -3,8 +3,10 @@ import { describe, test } from "node:test";
 
 import type { TelemetryRequest } from "../src/lib/api.ts";
 import {
+  TIME_RANGES,
   buildRoundTripChart,
   classifyRequestCaller,
+  describeWindow,
   formatRequestRouteBadge,
   percentile,
   summarizeServingActivity,
@@ -49,6 +51,26 @@ describe("monitorChart caller classification and route badges", () => {
     const resolving = makeReq({ id: 6, endpoint: "chat", route: null, phase: "resolving" });
     assert.equal(formatRequestRouteBadge(peerDelegated, 1), "Circle Peer");
     assert.equal(formatRequestRouteBadge(resolving, 1), "Routing");
+  });
+});
+
+describe("monitorChart line under the chart", () => {
+  test("says how many requests the window holds, and which kind", () => {
+    const text = (total: number, key: string, filter: "all" | "public" | "circle" | "local") =>
+      describeWindow(total, TIME_RANGES.find((range) => range.key === key)!, filter);
+    assert.equal(text(0, "live", "all"), "No requests in the last 2 minutes");
+    assert.equal(text(1, "1h", "all"), "1 request in the last hour");
+    assert.equal(text(0, "15m", "public"), "No Public Pool requests in the last 15 minutes");
+    assert.equal(text(7, "24h", "circle"), "7 Circle requests in the last 24 hours");
+    assert.equal(text(2, "live", "local"), "2 Local requests in the last 2 minutes");
+  });
+
+  test("names each window by its real length", () => {
+    const minutes = { "2 minutes": 2, "15 minutes": 15, hour: 60, "24 hours": 1440 };
+    assert.deepEqual(
+      Object.fromEntries(TIME_RANGES.map((range) => [range.span, range.windowMs / 60_000])),
+      minutes,
+    );
   });
 });
 

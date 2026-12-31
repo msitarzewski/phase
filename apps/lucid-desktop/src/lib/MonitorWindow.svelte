@@ -15,6 +15,7 @@
     buildRoundTripChart,
     callerLabel,
     classifyRequestCaller,
+    describeWindow,
     formatChartAxisValue,
     formatClockTick,
     formatRequestRouteBadge,
@@ -24,6 +25,9 @@
     type RoundTripPoint,
     type TimeRangeKey,
   } from "./monitorChart";
+
+  /** `docked`: the right panel of the main window instead of a window of its own. */
+  let { docked = false, onClose }: { docked?: boolean; onClose?: () => void } = $props();
 
   const POLL_MS = 250;
   const HISTORY_LEN = 60;
@@ -56,6 +60,7 @@
   let helperSeries = $state<HelperSeries[]>([]);
   let cancellingLoad = $state(false);
   let alwaysOnTop = $state(false);
+  let dockError = $state<string | null>(null);
   let rtRange = $state<TimeRangeKey>("15m");
   let rtMetric = $state<ChartMetricKey>("activity");
   let rtCallerFilter = $state<CallerFilter>("all");
@@ -70,6 +75,16 @@
       await lucidApi.setMonitorAlwaysOnTop(next);
     } catch {
       alwaysOnTop = !next;
+    }
+  }
+
+  async function toggleDocked() {
+    dockError = null;
+    try {
+      // On success this view closes and the other one opens.
+      await lucidApi.setMonitorDocked(!docked);
+    } catch (err) {
+      dockError = err instanceof Error ? err.message : String(err);
     }
   }
 
@@ -260,6 +275,7 @@
   onMount(() => {
     void pollOnce();
     pollTimer = setInterval(() => {
+      if (docked && document.hidden) return;
       void pollOnce();
     }, POLL_MS);
   });
@@ -305,13 +321,16 @@
     ),
   );
 
-  const RT_SVG_W = 520;
+  // The chart is drawn at its real width, so its labels stay readable in a
+  // narrow panel.
+  let rtChartWidth = $state(0);
+  let rtSvgW = $derived(rtChartWidth > 0 ? rtChartWidth : 520);
   const RT_SVG_H = 128;
   const RT_PAD_L = 42;
   const RT_PAD_R = 10;
   const RT_PAD_T = 10;
   const RT_PAD_B = 22;
-  const RT_PLOT_W = RT_SVG_W - RT_PAD_L - RT_PAD_R;
+  let rtPlotW = $derived(Math.max(1, rtSvgW - RT_PAD_L - RT_PAD_R));
   const RT_PLOT_H = RT_SVG_H - RT_PAD_T - RT_PAD_B;
 
   function rtY(value: number, maxY: number): number {
@@ -324,7 +343,7 @@
     return rtChart.points
       .map(
         (p) =>
-          `${(RT_PAD_L + p.xFrac * RT_PLOT_W).toFixed(1)},${rtY(p.value, rtChart.maxY).toFixed(1)}`,
+          `${(RT_PAD_L + p.xFrac * rtPlotW).toFixed(1)},${rtY(p.value, rtChart.maxY).toFixed(1)}`,
       )
       .join(" ");
   });
@@ -332,7 +351,7 @@
   let rtAreaPath = $derived.by(() => {
     if (rtMetric === "activity" || rtChart.points.length < 2) return "";
     const coords = rtChart.points.map((p) => ({
-      x: RT_PAD_L + p.xFrac * RT_PLOT_W,
+      x: RT_PAD_L + p.xFrac * rtPlotW,
       y: rtY(p.value, rtChart.maxY),
     }));
     const baseline = RT_PAD_T + RT_PLOT_H;
@@ -685,6 +704,9 @@
         : "flow-link idle";
   }
 
+  // Dragging the docked panel must not move the main window.
+  let dragRegion = $derived(docked ? undefined : "deep");
+
   const STAGES = [
     { key: "send", label: "Send" },
     { key: "route", label: "Route" },
@@ -694,9 +716,10 @@
   ];
 </script>
 
-<div class="hud" data-tauri-drag-region="deep">
-  <header class="hud-header" data-tauri-drag-region="deep">
-    <div class="header-lead" data-tauri-drag-region="deep"></div>
+<div class="hud-root" class:docked>
+<div class="hud" data-tauri-drag-region={dragRegion}>
+  <header class="hud-header" data-tauri-drag-region={dragRegion}>
+    <div class="header-lead" data-tauri-drag-region={dragRegion}></div>
     <div class="view-toggle" role="tablist" aria-label="Activity Monitor view" data-tauri-drag-region="false">
       <button
         class="toggle-btn"
@@ -725,25 +748,60 @@
           Metadata only
         </span>
       {/if}
+      {#if !docked}
+        <button
+          type="button"
+          class="pin-btn"
+          class:active={alwaysOnTop}
+          onclick={toggleAlwaysOnTop}
+          aria-pressed={alwaysOnTop}
+          title={alwaysOnTop ? "Unpin window (stop keeping on top)" : "Pin Activity Monitor on top of other windows"}
+        >
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M5.5 2.5h5l-.8 3.6 2.1 2.1v1.3H4.2V8.2l2.1-2.1-.8-3.6Z" />
+            <path d="M8 9.5V14" />
+          </svg>
+          <span class="pin-label">{alwaysOnTop ? "Pinned" : "Pin"}</span>
+        </button>
+      {/if}
       <button
         type="button"
         class="pin-btn"
-        class:active={alwaysOnTop}
-        onclick={toggleAlwaysOnTop}
-        aria-pressed={alwaysOnTop}
-        title={alwaysOnTop ? "Unpin window (stop keeping on top)" : "Pin Activity Monitor on top of other windows"}
+        onclick={toggleDocked}
+        aria-label={docked ? "Pop out" : "Dock"}
+        title={docked ? "Open Activity Monitor in its own window" : "Show Activity Monitor inside the LUCID window, on the right"}
       >
         <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M5.5 2.5h5l-.8 3.6 2.1 2.1v1.3H4.2V8.2l2.1-2.1-.8-3.6Z" />
-          <path d="M8 9.5V14" />
+          {#if docked}
+            <path d="M9.5 2.5h4v4M13.5 2.5 8 8M7 3.5H3.5a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V9" />
+          {:else}
+            <rect x="2" y="3" width="12" height="10" rx="1.5" />
+            <path d="M10 3v10" />
+          {/if}
         </svg>
-        <span class="pin-label">{alwaysOnTop ? "Pinned" : "Pin"}</span>
+        <span class="pin-label">{docked ? "Pop out" : "Dock"}</span>
       </button>
+      {#if docked}
+        <button
+          type="button"
+          class="pin-btn close-btn"
+          onclick={() => onClose?.()}
+          aria-label="Close Activity Monitor"
+          title="Close Activity Monitor"
+        >
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+            <path d="m4 4 8 8M12 4l-8 8" />
+          </svg>
+        </button>
+      {/if}
     </div>
   </header>
 
   {#if error}
     <div class="hud-error">{error}</div>
+  {/if}
+  {#if dockError}
+    <div class="hud-error">{dockError}</div>
   {/if}
 
   {#if telemetry?.image_activity}
@@ -1422,7 +1480,7 @@
   {/if}
 
   <!-- Recent Round-Trips (Metadata Only) -->
-  <section class="panel table-panel" data-tauri-drag-region="false">
+  <section class="panel" data-tauri-drag-region="false">
     <div class="panel-head rt-head">
       <div class="rt-head-left">
         <span class="panel-label">Recent Round-Trips</span>
@@ -1520,8 +1578,9 @@
 
     <!-- Time-Series Chart -->
     <div class="rt-chart-wrap">
+      <div bind:clientWidth={rtChartWidth}>
       <svg
-        viewBox={`0 0 ${RT_SVG_W} ${RT_SVG_H}`}
+        viewBox={`0 0 ${rtSvgW} ${RT_SVG_H}`}
         class="rt-chart-svg"
         role="img"
         aria-label={`Round-trip ${rtMetric} over ${rtChart.range.label}`}
@@ -1543,7 +1602,7 @@
           <line
             x1={RT_PAD_L}
             y1={y}
-            x2={RT_SVG_W - RT_PAD_R}
+            x2={rtSvgW - RT_PAD_R}
             y2={y}
             class="rt-grid-line"
           />
@@ -1557,20 +1616,20 @@
           {formatClockTick(rtChart.windowStartMs, rtRange)}
         </text>
         <text
-          x={RT_PAD_L + RT_PLOT_W / 2}
+          x={RT_PAD_L + rtPlotW / 2}
           y={RT_SVG_H - 5}
           text-anchor="middle"
           class="rt-axis-text"
         >
           {formatClockTick((rtChart.windowStartMs + rtChart.windowEndMs) / 2, rtRange)}
         </text>
-        <text x={RT_SVG_W - RT_PAD_R} y={RT_SVG_H - 5} text-anchor="end" class="rt-axis-text">
+        <text x={rtSvgW - RT_PAD_R} y={RT_SVG_H - 5} text-anchor="end" class="rt-axis-text">
           Now
         </text>
 
         {#if rtMetric === "activity"}
           <!-- Stacked Activity Bars by Caller (Public Pool / Circle / Local) -->
-          {@const slotW = RT_PLOT_W / rtChart.buckets.length}
+          {@const slotW = rtPlotW / rtChart.buckets.length}
           {@const barW = Math.max(4, slotW - 4)}
           {#each rtChart.buckets as b (b.index)}
             {@const x = RT_PAD_L + b.index * slotW + (slotW - barW) / 2}
@@ -1634,7 +1693,7 @@
             <polyline points={rtLinePoints} fill="none" class="rt-series-line" />
           {/if}
           {#each rtChart.points as pt (pt.id)}
-            {@const cx = RT_PAD_L + pt.xFrac * RT_PLOT_W}
+            {@const cx = RT_PAD_L + pt.xFrac * rtPlotW}
             {@const cy = rtY(pt.value, rtChart.maxY)}
             <!-- svelte-ignore a11y_no_static_element_interactions -->
             <g
@@ -1657,6 +1716,7 @@
           {/each}
         {/if}
       </svg>
+      </div>
 
       {#if hoveredPoint}
         {@const req = hoveredPoint.req}
@@ -1684,10 +1744,9 @@
             <span class="rt-caller-tag tag-local">Local {hoveredBucket.localCount}</span>
           {/if}
         </div>
-      {:else if rtChart.summary.total === 0}
+      {:else}
         <div class="rt-hover-strip dim">
-          No requests in the last {rtChart.range.label}
-          {rtCallerFilter !== "all" ? ` for ${callerLabel(rtCallerFilter)}` : ""}.
+          {describeWindow(rtChart.summary.total, rtChart.range, rtCallerFilter)}
         </div>
       {/if}
     </div>
@@ -1698,7 +1757,7 @@
         traffic and timing here.
       </p>
     {:else if rtChart.filteredRequests.length > 0}
-      <div class="rt-list" data-tauri-drag-region="false">
+      <div class="rt-list">
         {#each rtChart.filteredRequests.slice(0, 8) as req (req.id)}
           {@const caller = classifyRequestCaller(req)}
           {@const rowCancellable =
@@ -1713,12 +1772,12 @@
             <span class={`rt-route rt-caller-tag tag-${caller}`}>
               {formatRequestRouteBadge(req, activeHelperCount)}
             </span>
-            <span class="mono">{formatMs(req.ttft_ms)}</span>
-            <span class="mono accent">
+            <span class="rt-num mono" title="Time to first token">{formatMs(req.ttft_ms)}</span>
+            <span class="rt-num mono accent" title="Tokens per second">
               {req.tok_per_s > 0 ? `${req.tok_per_s.toFixed(1)}` : "—"}
             </span>
-            <span class="mono">{req.tokens}t</span>
-            <span class="mono">{formatMs(req.total_ms ?? req.elapsed_ms)}</span>
+            <span class="rt-num mono" title="Tokens">{req.tokens}t</span>
+            <span class="rt-num mono" title="Total time">{formatMs(req.total_ms ?? req.elapsed_ms)}</span>
             <span
               class="rt-state"
               class:ok={req.phase === "done"}
@@ -1751,6 +1810,7 @@
     {/if}
   </section>
 </div>
+</div>
 
 <style>
   .image-activity-card { display:flex; flex-direction:column; gap:.35rem; padding:.65rem; border:1px solid currentColor; border-radius:8px; font-size:.75rem; margin:.5rem; }
@@ -1762,12 +1822,22 @@
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", sans-serif;
   }
 
+  /* Scrolls as one, because the page itself never scrolls. Sizes below follow
+     the monitor's own width, as a window or as a panel. */
+  .hud-root {
+    container: monitor / inline-size;
+    height: 100%;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    background: var(--hud-bg);
+  }
+
   .hud {
     display: flex;
     flex-direction: column;
     gap: 8px;
-    padding: 4px 12px 12px;
-    min-height: 100vh;
+    padding: 0 12px 12px;
+    min-height: 100%;
     box-sizing: border-box;
     background: var(--hud-bg);
     color: var(--hud-text);
@@ -1775,14 +1845,27 @@
   }
 
   .hud-header {
+    position: sticky;
+    top: 0;
+    z-index: 2;
     display: grid;
     grid-template-columns: 1fr auto 1fr;
     align-items: center;
     gap: 8px;
     min-height: 28px;
-    padding: 0 2px;
+    padding: 4px 2px;
+    background: var(--hud-bg);
     user-select: none;
     -webkit-user-select: none;
+  }
+
+  .docked .hud-header {
+    grid-template-columns: auto 1fr;
+    padding: 8px 2px;
+  }
+
+  .docked .header-lead {
+    display: none;
   }
 
   .header-lead {
@@ -1886,7 +1969,7 @@
     padding: 0;
     border: 1px solid var(--hud-pill-border);
     background: var(--hud-pill-bg);
-    color: var(--hud-dim);
+    color: var(--hud-text-muted);
     border-radius: 999px;
     cursor: pointer;
     flex-shrink: 0;
@@ -1895,7 +1978,7 @@
   .flow-zoom-btn:hover,
   .flow-zoom-btn.active {
     color: var(--hud-text);
-    border-color: var(--hud-accent);
+    border-color: var(--hud-text-muted);
   }
 
   .flow-stage {
@@ -2524,17 +2607,10 @@
     color: var(--hud-rx-text);
   }
 
-  .table-panel {
-    flex: 1;
-    min-height: 0;
-  }
-
   .rt-list {
     display: flex;
     flex-direction: column;
     gap: 4px;
-    max-height: 145px;
-    overflow-y: auto;
   }
 
   .rt-row {
@@ -2625,14 +2701,19 @@
   .rt-head-left {
     display: flex;
     align-items: center;
-    gap: 8px;
+    flex-wrap: wrap;
+    gap: 2px 8px;
     min-width: 0;
     flex: 1 1 auto;
   }
 
+  .rt-head-left .panel-label {
+    flex: none;
+  }
+
   .rt-loaded {
     font-size: 10px;
-    max-width: 190px;
+    max-width: 100%;
   }
 
   .rt-controls {
@@ -2647,8 +2728,8 @@
     align-items: center;
     padding: 2px;
     border-radius: 7px;
-    background: var(--hud-row-bg, rgba(255, 255, 255, 0.04));
-    border: 1px solid var(--hud-border);
+    background: var(--hud-toggle-bg);
+    border: 1px solid var(--hud-toggle-border);
     gap: 1px;
   }
 
@@ -2669,8 +2750,9 @@
   }
 
   .rt-seg-btn.active {
-    background: var(--hud-surface-raised, rgba(255, 255, 255, 0.1));
-    color: var(--hud-text);
+    background: var(--hud-toggle-active-bg);
+    color: var(--hud-toggle-active-text);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12), 0 0 0 0.5px var(--hud-toggle-border);
   }
 
   .rt-meta-bar {
@@ -2693,7 +2775,7 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    border: 1px solid var(--hud-border);
+    border: 1px solid var(--hud-pill-border);
     background: transparent;
     color: var(--hud-text-muted);
     padding: 2px 7px;
@@ -2705,13 +2787,13 @@
 
   .rt-filter-pill:hover {
     color: var(--hud-text);
-    border-color: var(--hud-border-strong, rgba(255, 255, 255, 0.2));
+    border-color: var(--hud-text-muted);
   }
 
   .rt-filter-pill.active {
-    background: var(--hud-surface-raised, rgba(255, 255, 255, 0.1));
+    background: var(--hud-pill-bg);
     color: var(--hud-text);
-    border-color: var(--hud-border-strong, rgba(255, 255, 255, 0.25));
+    border-color: var(--hud-text-muted);
   }
 
   .rt-dot {
@@ -2747,9 +2829,9 @@
   }
 
   .rt-chart-wrap {
-    border: 1px solid var(--hud-border);
+    border: 1px solid var(--hud-canvas-border);
     border-radius: 9px;
-    background: rgba(0, 0, 0, 0.18);
+    background: var(--hud-canvas-bg);
     padding: 6px 6px 4px;
     display: flex;
     flex-direction: column;
@@ -2758,13 +2840,13 @@
 
   .rt-chart-svg {
     width: 100%;
-    height: auto;
+    height: 128px;
     display: block;
     overflow: visible;
   }
 
   .rt-grid-line {
-    stroke: var(--hud-border);
+    stroke: var(--hud-panel-border);
     stroke-width: 1;
     stroke-dasharray: 2 3;
   }
@@ -2802,7 +2884,7 @@
   }
 
   .rt-pt {
-    stroke: #111317;
+    stroke: var(--hud-canvas-bg);
     stroke-width: 1;
   }
 
@@ -2830,11 +2912,14 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    flex-wrap: wrap;
+    /* One line, always there: pointing at a bar must not move the list below. */
+    height: 22px;
+    overflow: hidden;
+    white-space: nowrap;
     font-size: 10px;
     color: var(--hud-text-muted);
-    padding: 2px 4px 1px;
-    border-top: 1px solid var(--hud-border);
+    padding: 2px 4px 0;
+    border-top: 1px solid var(--hud-panel-border);
   }
 
   .rt-caller-tag {
@@ -2849,23 +2934,23 @@
   }
 
   .tag-public {
-    color: #fbbf24;
+    color: var(--hud-warn-text);
     background: rgba(245, 158, 11, 0.14);
   }
 
   .tag-circle {
-    color: #60a5fa;
+    color: var(--hud-slice-a-text);
     background: rgba(59, 130, 246, 0.14);
   }
 
   .tag-local {
     color: var(--hud-text-muted);
-    background: rgba(255, 255, 255, 0.06);
+    background: var(--hud-pill-bg);
   }
 
   .tag-warm {
     color: var(--hud-text-dim);
-    background: rgba(255, 255, 255, 0.04);
+    background: var(--hud-pill-bg);
   }
 
   .rt-state {
@@ -2912,10 +2997,30 @@
     line-height: 1.45;
   }
 
+  /* Two lines per request: seven columns do not fit a narrow window or panel. */
+  @container monitor (max-width: 460px) {
+    .rt-row {
+      grid-template-columns: minmax(0, 1fr) repeat(3, auto) auto;
+      gap: 3px 9px;
+    }
+
+    .rt-model {
+      grid-area: 1 / 1 / 2 / 5;
+    }
+
+    .rt-state {
+      grid-area: 1 / 5;
+    }
+
+    .rt-num {
+      text-align: right;
+    }
+  }
+
   /* Responsive compact layout for small / corner-tucked windows */
-  @media (max-width: 390px) {
+  @container monitor (max-width: 390px) {
     .hud {
-      padding: 4px 8px 10px;
+      padding: 0 8px 10px;
       gap: 6px;
     }
 
@@ -2940,12 +3045,12 @@
     }
   }
 
-  @media (max-width: 340px) {
+  @container monitor (max-width: 340px) {
     .header-lead {
       min-width: 0;
     }
 
-    .hud-header {
+    .hud-root:not(.docked) .hud-header {
       grid-template-columns: auto 1fr auto;
     }
 

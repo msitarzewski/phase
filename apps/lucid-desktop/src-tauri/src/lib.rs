@@ -363,6 +363,10 @@ struct DesktopPrefs {
     window_y: Option<i32>,
     #[serde(default)]
     activity_monitor_open: bool,
+    /// Show Activity Monitor as the right panel of the main window instead of
+    /// a window of its own.
+    #[serde(default)]
+    monitor_docked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     monitor_width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -432,6 +436,7 @@ impl Default for DesktopPrefs {
             window_x: None,
             window_y: None,
             activity_monitor_open: false,
+            monitor_docked: false,
             monitor_width: None,
             monitor_height: None,
             monitor_x: None,
@@ -456,6 +461,7 @@ struct ManagedDaemon {
 struct MonitorGeometryCache {
     size: Option<(u32, u32)>,
     position: Option<(i32, i32)>,
+    docked: bool,
 }
 
 struct AppController {
@@ -742,6 +748,7 @@ impl AppController {
         let initial_monitor_geom = MonitorGeometryCache {
             size: prefs.saved_monitor_size(),
             position: prefs.saved_monitor_position(),
+            docked: prefs.monitor_docked,
         };
         let http = reqwest::Client::builder()
             .no_proxy()
@@ -1435,21 +1442,41 @@ fn secure_webview_builder<'a>(
         .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
 }
 
-fn show_or_create_monitor_window(app: &AppHandle, focus: bool) -> Result<()> {
+/// Remember whether Activity Monitor is open, and where when `docked` is given.
+async fn save_monitor_state(ctrl: &AppController, open: bool, docked: Option<bool>) {
+    let mut prefs = ctrl.prefs.lock().await;
+    let docked = docked.unwrap_or(prefs.monitor_docked);
+    if prefs.activity_monitor_open != open || prefs.monitor_docked != docked {
+        prefs.activity_monitor_open = open;
+        prefs.monitor_docked = docked;
+        let _ = save_prefs(&ctrl.state_dir, &prefs);
+    }
+}
+
+/// Open Activity Monitor where the user last had it: the main window's right
+/// panel, or its own window.
+fn show_monitor(app: &AppHandle, focus: bool) -> Result<()> {
     if focus {
         hide_popover_window(app);
     }
     let ctrl = app.state::<Arc<AppController>>().inner().clone();
+    let docked = ctrl.monitor_geometry.read().is_ok_and(|g| g.docked);
     {
-        let ctrl_open = ctrl.clone();
-        tauri::async_runtime::spawn(async move {
-            let mut prefs = ctrl_open.prefs.lock().await;
-            if !prefs.activity_monitor_open {
-                prefs.activity_monitor_open = true;
-                let _ = save_prefs(&ctrl_open.state_dir, &prefs);
-            }
-        });
+        let ctrl = ctrl.clone();
+        tauri::async_runtime::spawn(async move { save_monitor_state(&ctrl, true, None).await });
     }
+    if !docked {
+        return show_or_create_monitor_window(app, focus);
+    }
+    if focus {
+        show_main_window(app, None);
+    }
+    app.emit_to("main", "lucid-monitor-panel", true)?;
+    Ok(())
+}
+
+fn show_or_create_monitor_window(app: &AppHandle, focus: bool) -> Result<()> {
+    let ctrl = app.state::<Arc<AppController>>().inner().clone();
     let theme = current_app_theme(app);
     if let Some(existing) = app.get_webview_window("monitor") {
         apply_theme_to_window(&existing, theme);
@@ -2174,7 +2201,7 @@ async fn popover_action(
         "open_onboarding" => show_main_window(&app, Some("onboarding")),
         "open_settings" => show_main_window(&app, Some("settings")),
         "open_monitor" => {
-            show_or_create_monitor_window(&app, true).map_err(|e| e.to_string())?;
+            show_monitor(&app, true).map_err(|e| e.to_string())?;
         }
         "quit" => {
             if let Some(ctrl) = app.try_state::<Arc<AppController>>() {
@@ -2191,7 +2218,59 @@ async fn popover_action(
 #[tauri::command]
 async fn open_monitor_window(window: tauri::WebviewWindow, app: AppHandle) -> Result<(), String> {
     require_main_window(&window)?;
-    show_or_create_monitor_window(&app, true).map_err(|e| e.to_string())
+    show_monitor(&app, true).map_err(|e| e.to_string())
+}
+
+/// Whether the main window shows Activity Monitor as its right panel.
+#[tauri::command]
+async fn get_monitor_panel_open(
+    window: tauri::WebviewWindow,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<bool, String> {
+    require_main_window(&window)?;
+    let prefs = ctrl.prefs.lock().await;
+    Ok(prefs.monitor_docked && prefs.activity_monitor_open)
+}
+
+#[tauri::command]
+async fn close_monitor_panel(
+    window: tauri::WebviewWindow,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<(), String> {
+    require_main_window(&window)?;
+    save_monitor_state(&ctrl, false, None).await;
+    Ok(())
+}
+
+/// Move Activity Monitor into the main window, or back to its own window.
+#[tauri::command]
+async fn set_monitor_docked(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+    docked: bool,
+) -> Result<(), String> {
+    if window.label() != "main" && window.label() != "monitor" {
+        return Err("Unauthorized window".to_string());
+    }
+    if !docked {
+        // Open the window first: if that fails, the panel stays.
+        show_or_create_monitor_window(&app, true).map_err(|e| e.to_string())?;
+    }
+    if let Ok(mut cache) = ctrl.monitor_geometry.write() {
+        cache.docked = docked;
+    }
+    save_monitor_state(&ctrl, true, Some(docked)).await;
+    app.emit_to("main", "lucid-monitor-panel", docked)
+        .map_err(|e| e.to_string())?;
+    if docked {
+        show_main_window(&app, None);
+        if let Some(monitor) = app.get_webview_window("monitor") {
+            // Not `close`, which would record that the user closed the monitor.
+            monitor.destroy().map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -5268,7 +5347,7 @@ pub fn run() {
                 "menu_settings" => show_main_window(app, Some("settings")),
                 "menu_about" => show_main_window(app, Some("about")),
                 "menu_monitor" => {
-                    let _ = show_or_create_monitor_window(app, true);
+                    let _ = show_monitor(app, true);
                 }
                 _ => {}
             });
@@ -5319,7 +5398,7 @@ pub fn run() {
                 "chat" => show_main_window(app, Some("chat")),
                 "onboarding" => show_main_window(app, Some("onboarding")),
                 "monitor" => {
-                    let _ = show_or_create_monitor_window(app, true);
+                    let _ = show_monitor(app, true);
                 }
                 "quit" => {
                     if let Some(ctrl) = app.try_state::<Arc<AppController>>() {
@@ -5468,7 +5547,7 @@ pub fn run() {
                     let _ = main_win.hide();
                 } else {
                     if ctrl_for_boot.initial_activity_monitor_open {
-                        let _ = show_or_create_monitor_window(app.handle(), false);
+                        let _ = show_monitor(app.handle(), false);
                     }
                     let _ = main_win.show();
                     let _ = main_win.set_focus();
@@ -5511,6 +5590,9 @@ pub fn run() {
             set_launch_at_login,
             get_telemetry,
             open_monitor_window,
+            get_monitor_panel_open,
+            close_monitor_panel,
+            set_monitor_docked,
             set_monitor_always_on_top,
             get_theme,
             set_theme,
@@ -7264,6 +7346,7 @@ mod tests {
         assert_eq!(parsed.saved_window_position(), None);
         assert!(parsed.chat_sidebar_open);
         assert!(!parsed.activity_monitor_open);
+        assert!(!parsed.monitor_docked);
         assert_eq!(parsed.saved_monitor_size(), None);
         assert_eq!(parsed.saved_monitor_position(), None);
 

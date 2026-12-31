@@ -192,6 +192,121 @@ async fn public_cid_and_alias_selection_never_query_persistent_model_keys() {
     controller.shutdown().await;
 }
 
+/// With the Public Pool on, a request that did not choose the pool still finds a
+/// circle computer this one has not listed yet, when the pool offers the same model.
+#[tokio::test]
+async fn a_circle_model_the_pool_also_offers_is_found_without_a_cached_list() {
+    use crate::node_config::{NodeConfig, NodeConfigStore};
+
+    let circle_identity = NodeIdentity::generate();
+    let circle_peer = peer_id_of(&circle_identity);
+    let transport = Arc::new(MockDht {
+        catalog_providers: vec![circle_peer],
+        ..MockDht::default()
+    });
+    let shared = sample_caps("shared", 42);
+    let circle = ModelRegistry::new(circle_identity, transport.clone());
+    circle.advertise_loaded(shared.clone()).await.unwrap();
+
+    let public_identity = NodeIdentity::generate();
+    let public_peer = peer_id_of(&public_identity);
+    let public = ModelRegistry::new(public_identity, transport.clone());
+    public.set_dht_publish_enabled(false);
+    public.advertise_loaded(shared.clone()).await.unwrap();
+    assert!(public
+        .publish_public_catalog(&NodeConfig {
+            public_donate_enabled: true,
+            approved_provide_models: vec![shared.model_id.clone()],
+            ..Default::default()
+        })
+        .await
+        .unwrap());
+
+    for requested in [
+        "shared",
+        "shared:latest",
+        &shared.model_cid.to_hex(),
+        "auto",
+    ] {
+        for preflight in [false, true] {
+            if requested == "auto" && !preflight {
+                continue; // Virtual names are only resolved by the preflight.
+            }
+            let identity = NodeIdentity::generate();
+            let registry = Arc::new(ModelRegistry::new(identity.clone(), transport.clone()));
+            registry
+                .refresh_public_pool_peers(
+                    PeerId::random(),
+                    vec![phase_net::discovery::RendezvousPeer {
+                        namespace: phase_net::discovery::PUBLIC_POOL_NAMESPACE.into(),
+                        peer_id: public_peer,
+                        addresses: vec!["/ip4/127.0.0.1/tcp/12345".parse().unwrap()],
+                        ttl_seconds: 120,
+                    }],
+                )
+                .await;
+            assert!(!registry.public_pool_offers().await.is_empty());
+            let temp = tempfile::tempdir().unwrap();
+            let evidence = Arc::new(
+                EvidenceRuntime::open(temp.path().join("evidence.log"), peer_id_of(&identity))
+                    .unwrap(),
+            );
+            evidence
+                .set_operator_override(
+                    circle_peer,
+                    OperatorOverride {
+                        pinned: true,
+                        blocked: false,
+                    },
+                )
+                .unwrap();
+            let primary = discovery_for(&identity);
+            let controller = Arc::new(EphemeralPublicTransport::dedicated(
+                *primary.local_peer_id(),
+            ));
+            controller.reconcile(true).await.unwrap();
+            let router = Router::new(
+                None,
+                registry,
+                Arc::new(PolicyEngine::new_for_tests(
+                    PolicyConfig::default(),
+                    PolicyState::default(),
+                )),
+                identity,
+                primary,
+            )
+            .with_evidence_runtime(evidence)
+            .with_public_config(NodeConfigStore::in_memory(NodeConfig {
+                public_consume_enabled: true,
+                ..Default::default()
+            }))
+            .with_public_transport(controller.clone());
+
+            transport.record_reads.lock().unwrap().clear();
+            let (via, cid) = if preflight {
+                let ready = router.ready_chat_model(requested, false, false).await;
+                let ready = ready.unwrap_or_else(|| panic!("{requested}: nothing is ready"));
+                (ready.decision.via, Some(ready.caps.model_cid))
+            } else {
+                let (decision, cid) = router.route_with_cid(requested, false).await;
+                (decision.via, cid)
+            };
+            assert!(
+                matches!(via, RouteVia::Peer { peer_id } if peer_id == circle_peer),
+                "{requested}, preflight {preflight}: {via:?}"
+            );
+            assert_eq!(cid, Some(shared.model_cid));
+            // Only the circle computer's general list was read, never this model's key.
+            assert_eq!(
+                *transport.record_reads.lock().unwrap(),
+                [crate::registry::catalog_publisher_key(&circle_peer)],
+                "{requested}, preflight {preflight}"
+            );
+            controller.shutdown().await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn requests_of_one_public_turn_stay_with_one_provider() {
     use crate::node_config::{NodeConfig, NodeConfigStore};

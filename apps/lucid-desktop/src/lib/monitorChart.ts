@@ -8,15 +8,17 @@ export type ChartMetricKey = "activity" | "tok_s" | "ttft" | "total";
 export interface TimeRangeSpec {
   key: TimeRangeKey;
   label: string;
+  /** Completes "in the last …". */
+  span: string;
   windowMs: number;
   bucketCount: number;
 }
 
 export const TIME_RANGES: readonly TimeRangeSpec[] = [
-  { key: "live", label: "Live", windowMs: 2 * 60_000, bucketCount: 24 },
-  { key: "15m", label: "15m", windowMs: 15 * 60_000, bucketCount: 30 },
-  { key: "1h", label: "1h", windowMs: 60 * 60_000, bucketCount: 30 },
-  { key: "24h", label: "24h", windowMs: 24 * 60 * 60_000, bucketCount: 24 },
+  { key: "live", label: "Live", span: "2 minutes", windowMs: 2 * 60_000, bucketCount: 24 },
+  { key: "15m", label: "15m", span: "15 minutes", windowMs: 15 * 60_000, bucketCount: 30 },
+  { key: "1h", label: "1h", span: "hour", windowMs: 60 * 60_000, bucketCount: 30 },
+  { key: "24h", label: "24h", span: "24 hours", windowMs: 24 * 60 * 60_000, bucketCount: 24 },
 ];
 
 export const CHART_METRICS: readonly { key: ChartMetricKey; label: string }[] = [
@@ -46,6 +48,17 @@ export function callerLabel(kind: CallerKind): string {
     default:
       return "Local";
   }
+}
+
+/** The line under the chart while nothing is pointed at. */
+export function describeWindow(
+  total: number,
+  range: Pick<TimeRangeSpec, "span">,
+  filter: CallerFilter,
+): string {
+  const kind = filter === "all" ? "" : `${callerLabel(filter)} `;
+  const noun = total === 1 ? "request" : "requests";
+  return `${total === 0 ? "No" : total} ${kind}${noun} in the last ${range.span}`;
 }
 
 export function formatRequestRouteBadge(

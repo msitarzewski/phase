@@ -1,4 +1,4 @@
-import { mount } from "svelte";
+import { mount, type Component } from "svelte";
 import { listen } from "@tauri-apps/api/event";
 import "./app.css";
 import App from "./App.svelte";
@@ -25,6 +25,6 @@ void listen<ThemePreference>("lucid-theme-changed", (event) => {
 });
 
 const hash = window.location.hash;
-const RootComponent =
+const RootComponent: Component =
   hash === "#monitor" ? MonitorWindow : hash === "#popover" ? PopoverWindow : App;
 mount(RootComponent, { target });
